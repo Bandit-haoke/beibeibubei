@@ -11,7 +11,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 
 BASE = "http://127.0.0.1:8080/api"
 PY = r"D:\conda-envs\beibei\python.exe"
-DOC = Path(r"E:\学习资源\背书工具\docs\test-data\JavaWeb-测试讲义.md")
+DOC = ROOT / 'docs' / 'test-data' / 'JavaWeb-测试讲义.md'
 
 client = httpx.Client(base_url=BASE, timeout=httpx.Timeout(60, connect=10))
 

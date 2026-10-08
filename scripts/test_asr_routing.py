@@ -13,11 +13,13 @@ import sys
 
 import pymysql
 
-sys.path.insert(0, r'E:\学习资源\背书工具\beibei-agent')
+import pathlib as _pl  # noqa: E402
+ROOT = _pl.Path(__file__).resolve().parents[1]  # 本脚本位于 <root>/scripts/
+sys.path.insert(0, str(ROOT / 'beibei-agent'))
 
-ENV = r'E:\学习资源\背书工具\beibei-agent\.env'
+ENV = ROOT / 'beibei-agent' / '.env'
 env = {}
-for line in open(ENV, encoding='utf-8'):
+for line in open(str(ENV), encoding='utf-8'):
     m = re.match(r'\s*([A-Z_]+)\s*=\s*(.*)', line)
     if m:
         env[m.group(1)] = m.group(2).strip().strip('"').strip("'")

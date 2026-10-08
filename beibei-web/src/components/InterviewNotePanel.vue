@@ -204,13 +204,21 @@ async function doDelete(row: NoteVO) {
   }
 }
 
+// 引擎标签：OST / LFASR 都是引擎原生角色分离（能用），IAT 是靠大模型推断（降级）
+const ENGINE_TEXT: Record<string, string> = {
+  OST: '极速转写·角色分离',
+  LFASR: '语音转写·角色分离',
+  IAT: '语音听写·推断',
+}
+
 function engineText(row: NoteVO) {
   if (!row.engine) return '-'
-  return row.engine === 'LFASR' ? '语音转写·角色分离' : '语音听写·推断'
+  return ENGINE_TEXT[row.engine] || row.engine
 }
 
 function engineTagType(row: NoteVO) {
-  return row.engine === 'LFASR' ? ('success' as const) : ('warning' as const)
+  // 只有降级路径给 warning，让用户一眼看出"这次角色是猜的"
+  return row.engine === 'IAT' || !row.engine ? ('warning' as const) : ('success' as const)
 }
 </script>
 

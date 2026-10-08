@@ -299,8 +299,11 @@ public class AiConfigService {
     private AiDto.TestResultVO testAsr(AiProvider provider) {
         String vendor = provider.getVendor() == null ? "" : provider.getVendor().toLowerCase();
 
-        // 语音转写（面经用它做角色分离）：地址与协议都不同，走单独的探测接口
-        if ("xfyun_lfasr".equals(vendor)) {
+        // 面经专用的两个长音频服务（地址与协议都和语音听写不同，走单独的探测接口）：
+        //   xfyun_ost   极速录音转写大模型 —— 首选，1 小时音频约 1 分钟，自带角色分离
+        //   xfyun_lfasr 语音转写          —— 备选
+        // Python 侧的探测会先试极速转写、不行再试语音转写，并把结论写进 message。
+        if ("xfyun_lfasr".equals(vendor) || "xfyun_ost".equals(vendor)) {
             long startedLfasr = System.currentTimeMillis();
             Map<String, Object> body = agentClient.probeLfasr(provider.getId());
             boolean ok = Boolean.TRUE.equals(body.get("ok"));
@@ -310,10 +313,13 @@ public class AiConfigService {
 
             String message;
             if (ok) {
-                message = "语音转写可用（" + latency + " ms）—— "
+                Object engine = body.get("engine");
+                String tag = engine == null ? "" : "（" + engine + "）";
+                message = "语音转写可用" + tag + "（" + latency + " ms）—— "
                         + body.getOrDefault("message", "角色分离已开启");
             } else {
-                message = String.valueOf(body.getOrDefault("error", "探测失败"));
+                message = String.valueOf(body.getOrDefault("error", null) != null
+                        ? body.get("error") : body.getOrDefault("message", "探测失败"));
                 Object hint = body.get("hint");
                 if (hint != null && !String.valueOf(hint).isBlank()) {
                     message = message + " —— " + hint;

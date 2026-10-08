@@ -41,12 +41,15 @@ from typing import Any
 import httpx
 from sqlalchemy import text
 
+from app.config import get_settings
 from app.core.logging import get_logger
 from app.core.sse import EmitFn, ProgressReporter
 from app.db.mysql import get_engine
 from app.services.asr import (
+    SILENCE_RMS,
     AsrUnavailable,
     IAT_SAMPLE_RATE,
+    _audio_level,
     _similarity,
     _split_pcm,
     _transcribe_segment,
@@ -101,6 +104,9 @@ _FILLER_TOKENS = [
     # 口头禅
     "那个", "这个", "就是说", "然后就是", "怎么说呢", "对吧", "是吧",
     "你知道吧", "你懂我意思吧", "反正吧", "对不对",
+    # 追加：面试口语里高频但无信息量的收尾语
+    "然后呢", "这个呢", "那个呢", "所以说呢", "那样子", "这个样子",
+    "好吧", "行吧", "懂吧", "对吧对吧",
 ]
 
 # 边界字符集。
@@ -142,6 +148,20 @@ _SPACES_RE = re.compile(r"[ \t\u3000]{2,}")
 _LEADING_PUNCT_RE = re.compile(r"^[，。、；：！？…—～·\s]+")
 
 
+# 句中的「纯语气字」，无条件删除。
+#
+# ⚠️ 为什么敢无条件删：这几个字在中文技术表达里几乎不可能是一个实词的一部分。
+#
+# ⚠️ 为什么**不含「额」**：「额」是「额度 / 余额 / 名额 / 金额 / 总额」的常用字，
+#    无条件删会把「额度」变成「度」、「余额」变成「余」——
+#    这是**静默改错**，比留着语气词严重得多。所以要删「额」只能靠边界规则（见 _FILLER_RE）。
+_MID_FILLER_RE = re.compile(r"[嗯呃唔诶哎唉噢喔]+")
+
+# 「啊 / 哦 / 呀 / 哪 / 啦」夹在两个汉字之间时基本是语气词（"这个啊我" → "这个我"）。
+# 用「两侧都是汉字」的夹心条件，避免碰到「啊」开头的专有词。
+_SANDWICH_FILLER_RE = re.compile(r"(?<=[\u4e00-\u9fff])[啊哦呀哪啦](?=[\u4e00-\u9fff])")
+
+
 def clean_text_locally(raw: str) -> tuple[str, list[str]]:
     """
     确定性的本地清洗。返回 (清洗后文本, 被去掉的词)。
@@ -170,10 +190,25 @@ def clean_text_locally(raw: str) -> tuple[str, list[str]]:
         removed.append(match.group(0))
     text_value = _STUTTER_WORD_RE.sub(r"\1", text_value)
 
-    # 2. 语气词 / 口头禅
+    # 2. 语气词 / 口头禅（边界位置）
     for match in _FILLER_RE.finditer(text_value):
         removed.append(match.group(1))
     text_value = _FILLER_RE.sub("", text_value)
+
+    # 2b. 语气词（句中位置）
+    #
+    # 为什么还要单独一遍：上面 _FILLER_RE 只在「句首 / 标点旁」生效，
+    # 而真实口语里语气词大量出现在句子中间：
+    #     「我觉得这个呃就是说我当时啊做了个……」
+    # "呃"前面是"个"、后面是"就"，两侧都不是边界，上面那条规则完全命中不了。
+    # 这就是"清洗完还是一堆嗯嗯啊啊"的根因。
+    for match in _MID_FILLER_RE.finditer(text_value):
+        removed.append(match.group(0))
+    text_value = _MID_FILLER_RE.sub("", text_value)
+
+    for match in _SANDWICH_FILLER_RE.finditer(text_value):
+        removed.append(match.group(0))
+    text_value = _SANDWICH_FILLER_RE.sub("", text_value)
 
     # 3. 标点
     text_value = _DUP_PUNCT_RE.sub(r"\1", text_value)
@@ -260,7 +295,13 @@ def resolve_lfasr_credentials() -> LfasrCredentials | None:
     for ordered, is_dedicated in ((dedicated, True), (fallback, False)):
         for row in ordered:
             try:
-                cred = _row_to_credentials(row, source=f"AI 配置（{row[1]}）")
+                # 列顺序必须重排，见 resolve_ost_credentials 里的说明。
+                # 不重排的话 app_id 会变成"厂商名"，服务端回 26601，
+                # 会让人误以为"语音转写服务没开通"，白白排查半天。
+                cred = _row_to_credentials(
+                    (row[1], row[4], row[5], row[6], row[3]),
+                    source=f"AI 配置（{row[1]}）",
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("解密语音转写凭据失败 provider=%s：%s", row[0], exc)
                 continue
@@ -629,6 +670,603 @@ def probe_lfasr(provider_id: int | None = None) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+#  主路径：极速录音转写大模型（ost）
+# ---------------------------------------------------------------------------
+#
+# ⚠️ 这跟下面的 lfasr（raasr.xfyun.cn）是**两个完全不同的服务**，别混：
+#
+#                极速录音转写（本段）              语音转写（lfasr，下面那段）
+#   上传         upload-ost-api.xfyun.cn/file/...  raasr.xfyun.cn/api/upload
+#   建任务       ost-api.xfyun.cn/v2/ost/pro_create raasr.xfyun.cn/api/prepare
+#   查询         ost-api.xfyun.cn/v2/ost/query      raasr.xfyun.cn/api/getResult
+#   鉴权         HMAC-SHA256 + digest 头            base64(HmacSHA1(MD5(appid+ts)))
+#   角色分离     business.vspp_on = 1               has_seperate = true
+#   速度         1 小时音频约 1 分钟                明显更慢
+#
+# 为什么优先用它：**快**。之前降级路径（语音听写）必须按 1 倍速发送音频，
+# 30 分钟录音光发送就要 30 分钟，还因为 eos 判定问题大量失败。
+# 极速转写是服务端异步处理，同一份录音几分钟就出结果，且自带角色分离。
+#
+# 一个关键限制（踩过才知道）：
+#   **官方明确「目前 mp3 不支持角色分离」**。
+#   而用户的录音经常是 .mp3 扩展名、实际 AAC 封装 —— 直接传上去拿不到 spk 字段。
+#   所以这里统一先转成 **16k 单声道 raw PCM** 再上传（PCM 支持角色分离）。
+
+OST_UPLOAD_HOST = "upload-ost-api.xfyun.cn"
+OST_API_HOST = "ost-api.xfyun.cn"
+OST_UPLOAD_SMALL_PATH = "/file/upload"
+OST_MPU_INIT_PATH = "/file/mpupload/init"
+OST_MPU_UPLOAD_PATH = "/file/mpupload/upload"
+OST_MPU_COMPLETE_PATH = "/file/mpupload/complete"
+OST_CREATE_PATH = "/v2/ost/pro_create"
+OST_QUERY_PATH = "/v2/ost/query"
+
+OST_SMALL_UPLOAD_LIMIT = 30 * 1024 * 1024   # 官方：<30M 走小文件上传，否则分块
+OST_SLICE_BYTES = 10 * 1024 * 1024          # 分块大小，跟官方 demo 一个量级
+# 直传单片上限。留出余量（官方阈值 30M），避免边界上被服务端拒。
+# 28MB / 32KB每秒 ≈ 15 分钟音频一片。
+OST_PIECE_BYTES = 28 * 1024 * 1024
+OST_POLL_SECONDS = 5
+OST_MAX_WAIT_SECONDS = 40 * 60
+OST_DONE_STATUS = {"3", "4"}                # 3 处理完成  4 回调完成
+
+# 最近一次极速转写的分片数。
+# 为什么要有这个全局：分片上传时**每片的说话人编号是独立分配的**，
+# 第 2 片里引擎可能把面试官编成 0，直接拼起来会把两个人的话搞反。
+# 调用方据此决定是否让大模型重新统一角色。
+_LAST_OST_PIECES = 0
+
+
+@dataclass
+class OstCredentials:
+    app_id: str
+    api_key: str
+    api_secret: str
+    source: str
+    provider_id: int = 0
+    base_url: str = "https://ost-api.xfyun.cn/v2/ost"
+
+
+class OstUnavailable(RuntimeError):
+    """极速录音转写不可用。fatal=False 表示"没配置/可降级"，不必报错给用户。"""
+
+    def __init__(self, message: str, *, fatal: bool = True) -> None:
+        super().__init__(message)
+        self.fatal = fatal
+
+
+def _ost_error_text(err_no: Any, message: str) -> str:
+    """把讯飞返回的错误码翻译成"下一步该干什么"。"""
+    try:
+        code = int(err_no)
+    except (TypeError, ValueError):
+        code = -1
+    table = {
+        10107: "音频编码字段不对（encoding 传值不规范）。",
+        10303: "参数值不规范，检查 request_id / app_id 等是否为空。",
+        10043: "音频解码失败：上传的音频和 encoding 声明不一致。",
+        20304: "静音音频或格式不符：需要 16k、16bit、单声道。",
+        11203: "该服务的并发/额度用完了，稍后重试。",
+    }
+    hint = table.get(code)
+    if code in (401, 403) or "signature" in (message or "").lower():
+        hint = ("鉴权失败：极速录音转写的 APIKey/APISecret 与语音听写**不是同一套**，"
+                "请到讯飞控制台该服务的页面单独获取。")
+    return f"{message}（{hint}）" if hint else (message or "未知错误")
+
+
+def resolve_ost_credentials() -> OstCredentials | None:
+    """
+    找【极速录音转写】的凭据。
+
+    讯飞每个服务的密钥是独立的，所以只认明确指向这个服务的配置：
+      vendor = xfyun_ost，或 base_url 里含 ost-api。
+    找不到就返回 None（调用方自动降级到 lfasr / 语音听写）。
+    """
+    sql = text(
+        "SELECT id, name, vendor, base_url, app_id, api_key_enc, api_secret_enc "
+        "FROM bb_ai_provider "
+        "WHERE capability LIKE '%ASR%' AND enabled = 1 "
+        "ORDER BY priority ASC, id ASC"
+    )
+    try:
+        with get_engine().connect() as conn:
+            rows = conn.execute(sql).fetchall()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("查询极速转写凭据失败：%s", exc)
+        return None
+
+    from app.services.asr import _row_to_credentials  # 复用同一套解密逻辑
+
+    # ⚠️ 列顺序陷阱：这里的查询是
+    #      (id, name, vendor, base_url, app_id, api_key_enc, api_secret_enc)
+    #    而 _row_to_credentials 期望的是
+    #      (name, app_id, key_enc, secret_enc, base_url)
+    #    必须重排，否则会把「厂商名」当 app_id、「base_url」当密钥发出去，
+    #    服务端只会回一句 26601 非法应用信息|no appId info，
+    #    看着像"服务没开通"，实际是自己拼错了 —— 这个坑踩过一次，注释留证。
+    def _reorder(row: Any) -> tuple[Any, ...]:
+        return (row[1], row[4], row[5], row[6], row[3])
+
+    dedicated: list[Any] = []
+    fallback: list[Any] = []
+    for row in rows:
+        vendor = (row[2] or "").lower()
+        base_url = (row[3] or "").lower()
+        if vendor == "xfyun_ost" or "ost-api" in base_url:
+            dedicated.append(row)
+        elif vendor == "xfyun":
+            fallback.append(row)
+
+    # 优先用专门配的那条；没有再复用「语音听写」那条。
+    # 实测：极速录音转写与语音听写**共用同一套 APPID/APIKey/APISecret**
+    #（同一应用下开通即可），所以用户不用重复填一遍 —— 这是能自动跑通的关键。
+    for ordered, is_dedicated in ((dedicated, True), (fallback, False)):
+        for row in ordered:
+            try:
+                cred = _row_to_credentials(_reorder(row), source=f"AI 配置（{row[1]}）")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("解密极速转写凭据失败 provider=%s：%s", row[0], exc)
+                continue
+            if cred.app_id and cred.api_key and cred.api_secret:
+                suffix = "" if is_dedicated else "（复用语音听写凭据）"
+                return OstCredentials(
+                    app_id=cred.app_id,
+                    api_key=cred.api_key,
+                    api_secret=cred.api_secret,
+                    source=cred.source + suffix,
+                    provider_id=int(row[0]),
+                )
+            logger.warning("极速转写凭据不完整（provider #%s），跳过", row[0])
+    return None
+
+
+def _ost_auth_headers(host: str, path: str, method: str, body: bytes,
+                      cred: OstCredentials, *, with_digest: bool = True) -> dict[str, str]:
+    """
+    构造鉴权头。
+
+    signature_origin 的格式是固定的（注意 ':' 后面有一个空格）：
+        host: xxx
+        date: xxx
+        POST /path HTTP/1.1
+        digest: SHA-256=xxx
+
+    ⚠️ 文档示例里 headers 含 digest，但部分讯飞 HTTP 接口不带。
+    所以留了 with_digest 开关：先按文档带 digest，鉴权失败再退回不带。
+    """
+    import email.utils
+    import uuid  # noqa: F401  （占位，避免误用）
+
+    date = email.utils.formatdate(usegmt=True)
+    request_line = f"{method} {path} HTTP/1.1"
+
+    headers = {"host": host, "date": date}
+    if with_digest:
+        digest = "SHA-256=" + base64.b64encode(hashlib.sha256(body).digest()).decode()
+        headers["digest"] = digest
+        origin = f"host: {host}\ndate: {date}\n{request_line}\ndigest: {digest}"
+        signed = "host date request-line digest"
+    else:
+        origin = f"host: {host}\ndate: {date}\n{request_line}"
+        signed = "host date request-line"
+
+    signature = base64.b64encode(
+        hmac.new(cred.api_secret.encode("utf-8"), origin.encode("utf-8"), hashlib.sha256).digest()
+    ).decode()
+    headers["authorization"] = (
+        f'api_key="{cred.api_key}", algorithm="hmac-sha256", '
+        f'headers="{signed}", signature="{signature}"'
+    )
+    return headers
+
+
+def _ost_post(client: httpx.Client, host: str, path: str, body: bytes,
+              cred: OstCredentials, content_type: str) -> dict[str, Any]:
+    """POST 到 ost 接口，鉴权失败时自动退回"不带 digest"的签名再试一次。"""
+    last: Exception | None = None
+    for with_digest in (True, False):
+        headers = _ost_auth_headers(host, path, "POST", body, cred, with_digest=with_digest)
+        headers["content-type"] = content_type
+        try:
+            resp = client.post(f"https://{host}{path}", content=body, headers=headers, timeout=120.0)
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            continue
+        if resp.status_code in (401, 403):
+            last = OstUnavailable(
+                f"极速录音转写鉴权失败（HTTP {resp.status_code}）：{resp.text[:200]}"
+            )
+            logger.warning("极速转写鉴权失败（with_digest=%s），换另一种签名重试", with_digest)
+            continue
+        try:
+            data = resp.json()
+        except Exception as exc:  # noqa: BLE001
+            last = OstUnavailable(f"极速转写返回非 JSON（HTTP {resp.status_code}）：{resp.text[:200]}")
+            continue
+        if data.get("code") not in (0, "0", None):
+            raise OstUnavailable(
+                f"极速转写接口返回错误 code={data.get('code')}："
+                f"{_ost_error_text(data.get('code'), str(data.get('message') or ''))}"
+            )
+        return data
+    raise last if isinstance(last, OstUnavailable) else OstUnavailable(f"极速转写请求失败：{last}")
+
+
+def _ost_multipart(parts: list[dict[str, Any]]) -> tuple[str, bytes]:
+    """
+    手工拼 multipart 请求体。
+
+    为什么要手工拼：**鉴权的 digest 是对整个 body 算 SHA-256**，
+    但用 httpx 的 files= 时 body 是库内部生成的，拿不到字节就没法算摘要。
+    """
+    import io
+    import uuid
+
+    boundary = "----beibeiost" + uuid.uuid4().hex
+    out = io.BytesIO()
+    for part in parts:
+        out.write(f"--{boundary}\r\n".encode())
+        if part.get("filename"):
+            out.write(
+                f'Content-Disposition: form-data; name="{part["name"]}"; '
+                f'filename="{part["filename"]}"\r\n'.encode()
+            )
+            out.write(f'Content-Type: {part.get("content_type", "application/octet-stream")}\r\n\r\n'.encode())
+            out.write(part["data"])
+            out.write(b"\r\n")
+        else:
+            out.write(f'Content-Disposition: form-data; name="{part["name"]}"\r\n\r\n'.encode())
+            out.write(str(part["value"]).encode("utf-8"))
+            out.write(b"\r\n")
+    out.write(f"--{boundary}--\r\n".encode())
+    return boundary, out.getvalue()
+
+
+def _ost_upload_small(pcm: bytes, request_id: str, cred: OstCredentials,
+                      client: httpx.Client) -> str:
+    """小文件（<30M）一次传完，返回可下载的 url。"""
+    boundary, body = _ost_multipart([
+        {"name": "data", "filename": "audio.pcm", "content_type": "application/octet-stream", "data": pcm},
+        {"name": "app_id", "value": cred.app_id},
+        {"name": "request_id", "value": request_id},
+    ])
+    data = _ost_post(client, OST_UPLOAD_HOST, OST_UPLOAD_SMALL_PATH, body, cred,
+                     f"multipart/form-data; boundary={boundary}")
+    url = ((data.get("data") or {}).get("url")) or ""
+    if not url:
+        raise OstUnavailable(f"极速转写上传未返回 url：{data}")
+    return url
+
+
+def _ost_upload_multipart(pcm: bytes, request_id: str, cred: OstCredentials,
+                          client: httpx.Client, reporter: ProgressReporter,
+                          progress_range: tuple[int, int]) -> str:
+    """
+    大文件分块上传：init → 逐块 upload → complete。
+
+    30 分钟录音的 16k 单声道 PCM 有 57MB，超过 30M 阈值，必须走这条路。
+    """
+    import json as _json
+
+    lo, hi = progress_range
+
+    # 1) 初始化
+    init_body = _json.dumps({"request_id": request_id, "app_id": cred.app_id}).encode()
+    data = _ost_post(client, OST_UPLOAD_HOST, OST_MPU_INIT_PATH, init_body, cred, "application/json")
+    upload_id = ((data.get("data") or {}).get("upload_id")) or ""
+    if not upload_id:
+        raise OstUnavailable(f"极速转写分块上传初始化失败：{data}")
+
+    # 2) 逐块上传
+    total = max(1, (len(pcm) + OST_SLICE_BYTES - 1) // OST_SLICE_BYTES)
+    for index in range(total):
+        piece = pcm[index * OST_SLICE_BYTES:(index + 1) * OST_SLICE_BYTES]
+        boundary, body = _ost_multipart([
+            {"name": "data", "filename": f"slice{index}.pcm",
+             "content_type": "application/octet-stream", "data": piece},
+            {"name": "app_id", "value": cred.app_id},
+            {"name": "request_id", "value": request_id},
+            {"name": "upload_id", "value": upload_id},
+            {"name": "slice_id", "value": index},
+        ])
+        _ost_post(client, OST_UPLOAD_HOST, OST_MPU_UPLOAD_PATH, body, cred,
+                  f"multipart/form-data; boundary={boundary}")
+        reporter.emit(lo + int((hi - lo) * (index + 1) / total / 2),
+                      f"上传音频 {index + 1}/{total} 片")
+
+    # 3) 完成
+    done_body = _json.dumps({"request_id": request_id, "app_id": cred.app_id,
+                             "upload_id": upload_id}).encode()
+    data = _ost_post(client, OST_UPLOAD_HOST, OST_MPU_COMPLETE_PATH, done_body, cred, "application/json")
+    url = ((data.get("data") or {}).get("url")) or ""
+    if not url:
+        raise OstUnavailable(f"极速转写分块上传完成但没返回 url：{data}")
+    return url
+
+
+def _ost_to_utterances(result: dict[str, Any]) -> list[Utterance]:
+    """
+    解析转写结果。
+
+    lattice 里的每一项是一段话，带 `spk`（"段落-0" 这种，数字就是说话人编号）
+    和 `json_1best.st.rt[].ws[].cw[].w`（逐词）。优先用后处理过的 lattice，
+    没有再用 lattice2（原始结果）。
+    """
+    lattice = result.get("lattice") or result.get("lattice2") or []
+    out: list[Utterance] = []
+    seq = 0
+    for item in lattice:
+        if not isinstance(item, dict):
+            continue
+        st = ((item.get("json_1best") or {}).get("st") or {})
+        words: list[str] = []
+        for rt in (st.get("rt") or []):
+            for ws in (rt.get("ws") or []):
+                for cw in (ws.get("cw") or []):
+                    word = cw.get("w")
+                    if word:
+                        words.append(str(word))
+        text = "".join(words).strip()
+        if not text:
+            continue
+        speaker_id = 0
+        match = re.search(r"(\d+)", str(item.get("spk") or ""))
+        if match:
+            speaker_id = int(match.group(1)) + 1     # 引擎从 0 开始，这里从 1 开始
+        seq += 1
+        out.append(Utterance(
+            seq=seq,
+            text=text,
+            start_ms=int(item.get("begin") or 0),
+            end_ms=int(item.get("end") or 0),
+            speaker_id=speaker_id,
+        ))
+    return out
+
+
+def transcribe_with_ost(
+    audio_path: Path,
+    *,
+    reporter: ProgressReporter,
+    progress_range: tuple[int, int] = (5, 55),
+    speaker_num: int = 2,
+    credentials: OstCredentials | None = None,
+) -> list[Utterance]:
+    """
+    极速录音转写主路径：转码 16k 单声道 PCM → 上传 → 建任务 → 轮询 → 解析。
+
+    speaker_num=2 是「面试官 + 我」，正好对应讯飞的"指定说话人个数"。
+    传 0 表示盲分（引擎自己判断几个人）。
+    """
+    import json as _json
+    import uuid
+
+    start, end = progress_range
+    span = max(1, end - start)
+
+    cred = credentials or resolve_ost_credentials()
+    if cred is None:
+        raise OstUnavailable(
+            "没有找到「极速录音转写」的凭据。到「AI 配置」新增一条 ASR 能力、"
+            "厂商选「极速录音转写大模型（角色分离）」的配置即可启用。",
+            fatal=False,
+        )
+
+    from app.services.asr import transcode_to_pcm16k
+
+    reporter.emit(start, "正在转换音频（极速转写需要 16k 单声道 PCM）")
+    audio_bytes = audio_path.read_bytes()
+
+    def work() -> list[Utterance]:
+        pcm = transcode_to_pcm16k(audio_bytes, suffix=audio_path.suffix or ".mp3")
+        duration_s = int(len(pcm) / 2 / 16000)
+        if duration_s < 5:
+            raise OstUnavailable("音频太短（不足 5 秒），极速转写对这个长度不划算。", fatal=False)
+        logger.info("极速转写：音频 %.1f 秒，PCM %.1f MB，凭据来源 %s",
+                    duration_s, len(pcm) / 1024 / 1024, cred.source)
+
+        # ---- 分片：绕开官方的分块上传接口 ----
+        #
+        # 文档给了 /file/mpupload/* 三件套（init → upload → complete）做分块上传，
+        # 但**实测调用直接报**：
+        #     code=10001: silceId must not be empty
+        # 即使按文档把 slice_id 作为表单字段传了，服务端仍认不出来
+        #（文档示例与实际实现有出入，且错误信息里的 silceId 拼写也说明是服务端自研字段）。
+        #
+        # 而 /file/upload 这条小文件直传是**实测可用**的（探测就是走它成功的，能建出任务）。
+        # 所以改成：把 PCM 按 28MB 切成若干片，每片各走一次直传、各建一个任务，
+        # 最后按时间偏移合并 —— 复用已验证接口，不再赌那个有问题的分块上传。
+        #
+        # 代价：每片的说话人编号是**相互独立**的（第 2 片里引擎可能把面试官编成 0）。
+        # 所以多片时必须让大模型统一角色，见调用方的 role_source 处理。
+        pieces = [pcm[i:i + OST_PIECE_BYTES] for i in range(0, len(pcm), OST_PIECE_BYTES)]
+        global _LAST_OST_PIECES
+        _LAST_OST_PIECES = len(pieces)
+        logger.info("极速转写：PCM %.1f MB，切成 %d 片直传（单片上限 %d MB）",
+                    len(pcm) / 1024 / 1024, len(pieces), OST_PIECE_BYTES // 1024 // 1024)
+
+        merged: list[Utterance] = []
+        with httpx.Client(timeout=httpx.Timeout(180.0, connect=20.0)) as client:
+            # 1) 逐片上传 + 建任务，记下每片在整段录音里的起始偏移
+            #
+            # ⚠️ pending 里必须**一并存下片号**。踩过的坑：轮询阶段如果直接用上传循环的
+            #    变量 index，拿到的是循环结束后的残留值（永远等于最后一片），
+            #    结果所有片的说话人编号前缀相同、相互撞车，角色判定就错了。
+            pending: dict[str, tuple[int, int]] = {}   # task_id -> (起始毫秒, 片号)
+            offset_ms = 0
+            for index, piece in enumerate(pieces):
+                piece_ms = int(len(piece) / 2 / 16000 * 1000)
+                rid = uuid.uuid4().hex[:32]
+                reporter.emit(
+                    start + int(span * 0.3 * (index + 1) / len(pieces)),
+                    f"上传音频 {index + 1}/{len(pieces)} 片" + ("（整段一次上传）" if len(pieces) == 1 else ""),
+                )
+                audio_url = _ost_upload_small(piece, rid, cred, client)
+                payload = {
+                    "common": {"app_id": cred.app_id},
+                    "business": {
+                        "request_id": rid,
+                        "language": "zh_cn",
+                        "domain": "pro_ost_ed",
+                        "accent": "mandarin",
+                        "duration": int(piece_ms / 1000),
+                        "vspp_on": 1 if speaker_num else 0,   # 说话人分离
+                        "speaker_num": speaker_num or 0,
+                        "language_type": 1,                   # 中英混合自动
+                        "postproc_on": 1,
+                    },
+                    "data": {
+                        "audio_url": audio_url,
+                        "audio_src": "http",
+                        "audio_size": len(piece),
+                        "format": "audio/L16;rate=16000",
+                        "encoding": "raw",                    # 传的是 raw PCM
+                    },
+                }
+                body = _json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                data = _ost_post(client, OST_API_HOST, OST_CREATE_PATH, body, cred, "application/json")
+                task_id = str(((data.get("data") or {}).get("task_id")) or "")
+                if not task_id:
+                    raise OstUnavailable(f"极速转写创建任务失败（第 {index + 1} 片）：{data}")
+                pending[task_id] = (offset_ms, index)
+                offset_ms += piece_ms
+                logger.info("极速转写：第 %d/%d 片任务 %s 已创建", index + 1, len(pieces), task_id)
+
+            # 2) 轮询所有片，谁先好就先收谁
+            waited = 0
+            while pending and waited < OST_MAX_WAIT_SECONDS:
+                time.sleep(OST_POLL_SECONDS)
+                waited += OST_POLL_SECONDS
+                for task_id in list(pending):
+                    base, piece_index = pending[task_id]
+                    qbody = _json.dumps({
+                        "common": {"app_id": cred.app_id},
+                        "business": {"task_id": task_id},
+                    }).encode("utf-8")
+                    q = _ost_post(client, OST_API_HOST, OST_QUERY_PATH, qbody, cred, "application/json")
+                    qd = q.get("data") or {}
+                    status = str(qd.get("task_status") or "")
+                    if status in OST_DONE_STATUS:
+                        part = _ost_to_utterances(qd.get("result") or {})
+                        for item in part:
+                            merged.append(Utterance(
+                                seq=0,
+                                text=item.text,
+                                start_ms=item.start_ms + base,
+                                end_ms=item.end_ms + base,
+                                # 说话人编号做「片隔离」：片号*100 + 片内编号。
+                                # 否则两片的编号会撞在一起（都从 1 开始），
+                                # 合并后就分不清"第 1 片的说话人 1"和"第 2 片的说话人 1"了。
+                                speaker_id=piece_index * 100 + (item.speaker_id or 1),
+                            ))
+                        del pending[task_id]
+                        logger.info("极速转写：片任务 %s 完成（%d 段，偏移 %d ms）",
+                                    task_id, len(part), base)
+                    elif status in ("-1", "-2"):
+                        del pending[task_id]
+                        logger.warning("极速转写：片任务 %s 失败，状态 %s", task_id, status)
+                reporter.emit(
+                    start + int(span * 0.3) + min(int(span * 0.6), waited * 2),
+                    f"转写中…（还剩 {len(pending)} 片，已等 {waited} 秒；1 小时音频约需 1 分钟）",
+                )
+
+        if not merged:
+            raise OstUnavailable("极速转写没有返回任何内容。")
+        merged.sort(key=lambda u: u.start_ms)
+        for index, item in enumerate(merged, 1):
+            item.seq = index
+        logger.info("极速转写完成：%d 片 → %d 段", len(pieces), len(merged))
+        return merged
+
+    result = work()
+    reporter.emit(end, f"转写完成，共 {len(result)} 段")
+    return result
+
+
+def probe_ost(credentials: OstCredentials | None = None) -> dict[str, Any]:
+    """
+    探测极速录音转写是否真的可用。
+
+    ⚠️ 只测「上传」是不够的：上传接口基本不校验服务权限，随便一对密钥都能传成功，
+    结果就是"探测通过、真跑任务时报错"。所以这里**真的建一次任务**，
+    然后按返回错误码判断：
+
+      code=0            → 完全可用
+      20304 / 10043     → 音频被拒（1 秒静音太短），但**鉴权和服务权限都没问题** ✅
+      26601 / 26625 …   → 服务没开通或应用信息不对 ❌
+      401 / 403         → 密钥不对 ❌
+
+    这样即使拿一小段静音去试，也能区分"服务没开通"和"音频不合格"。
+    """
+    import json as _json
+    import uuid
+
+    cred = credentials or resolve_ost_credentials()
+    if cred is None:
+        return {
+            "ok": False,
+            "message": ("没有找到「极速录音转写」的凭据。到「AI 配置」新增一条 ASR 能力、"
+                        "厂商选「极速录音转写大模型（角色分离）」，"
+                        "填入该服务自己的 APPID / APIKey / APISecret。"),
+            "endpoint": f"https://{OST_API_HOST}{OST_CREATE_PATH}",
+        }
+
+    import numpy as np
+
+    silence = np.zeros(16000, dtype="<i2").tobytes()   # 1 秒静音，够触发上传与建任务
+    request_id = uuid.uuid4().hex[:32]
+    endpoint = f"https://{OST_API_HOST}{OST_CREATE_PATH}"
+
+    try:
+        with httpx.Client(timeout=httpx.Timeout(90.0, connect=15.0)) as client:
+            audio_url = _ost_upload_small(silence, request_id, cred, client)
+            payload = {
+                "common": {"app_id": cred.app_id},
+                "business": {
+                    "request_id": request_id,
+                    "language": "zh_cn",
+                    "domain": "pro_ost_ed",
+                    "accent": "mandarin",
+                    "duration": 1,
+                    "vspp_on": 0,      # 探测阶段不要求角色分离，避免音频不合格干扰判断
+                    "speaker_num": 0,
+                },
+                "data": {
+                    "audio_url": audio_url,
+                    "audio_src": "http",
+                    "audio_size": len(silence),
+                    "format": "audio/L16;rate=16000",
+                    "encoding": "raw",
+                },
+            }
+            body = _json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            try:
+                data = _ost_post(client, OST_API_HOST, OST_CREATE_PATH, body, cred, "application/json")
+            except OstUnavailable as exc:
+                msg = str(exc)
+                # 音频不合格 ≠ 服务不可用：这恰恰证明鉴权和服务权限都通过了
+                if "20304" in msg or "10043" in msg or "静音" in msg:
+                    return {
+                        "ok": True,
+                        "message": (f"极速录音转写可用（凭据来源：{cred.source}）。"
+                                    "探测音频是 1 秒静音，服务端按预期拒绝了它 —— "
+                                    "这正好说明鉴权与服务权限都正常。"),
+                        "endpoint": endpoint,
+                    }
+                return {"ok": False, "message": msg, "endpoint": endpoint}
+        return {
+            "ok": True,
+            "message": f"极速录音转写可用（凭据来源：{cred.source}）",
+            "endpoint": endpoint,
+        }
+    except OstUnavailable as exc:
+        return {"ok": False, "message": str(exc), "endpoint": endpoint}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "message": f"{type(exc).__name__}: {exc}", "endpoint": endpoint}
+
+
+# ---------------------------------------------------------------------------
 #  降级：语音听写 iat
 # ---------------------------------------------------------------------------
 
@@ -641,6 +1279,7 @@ def transcribe_with_iat(
     *,
     reporter: ProgressReporter,
     progress_range: tuple[int, int] = (5, 55),
+    concurrency: int = 0,
 ) -> list[Utterance]:
     """
     降级路径：用已配置的【语音听写】按 35 秒切段转写。
@@ -663,22 +1302,94 @@ def transcribe_with_iat(
 
     credentials = resolve_xfyun_credentials()
 
-    async def run_all() -> list[str]:
-        out: list[str] = []
-        for index, seg in enumerate(segments, 1):
-            out.append(await _transcribe_segment(seg, credentials))
+    if concurrency <= 0:
+        concurrency = get_settings().iat_concurrency
+
+    async def run_all() -> tuple[list[str], int, int]:
+        """
+        逐段识别。返回 (文本列表, 跳过数, 失败数)。
+
+        ⚠️ 两处关键容错，都是踩过坑才加的：
+
+        1. **静音段直接跳过，不发给讯飞。**
+           实测：录音开头常有几十秒到几分钟的空档（按下录音键才开口）。
+           静音段发过去，讯飞服务端收不到语音信号，会按 `server read msg timeout`
+           断开连接 —— 而且**每段要耗 57 秒 × 3 次重试**。
+           30 分钟的录音里只要第 1 段是静音，整个任务就死在这里，
+           一个字的转写都拿不到。永远不要指望静音段能识别出东西。
+
+        2. **单段失败不再中断整场。**
+           52 段里有一段网络抖动就丢整场，代价太大。改成跳过并计数，
+        3. **并发分片**：讯飞听写是流式接口，音频必须按 1 倍速发送，
+           所以单段耗时 ≈ 音频时长。串行跑 52 段 = 30 分钟，用户等到崩溃。
+           改成 N 路并发后总耗时降到 ⌈段数/N⌉ × 单段时长 ——
+           48 段、并发 6，约 5 分钟，**且不需要任何新服务**。
+        """
+        out: list[str] = [""] * len(segments)
+        skipped = 0
+        failed = 0
+        done = 0
+        lock = asyncio.Lock()
+        sem = asyncio.Semaphore(max(1, concurrency))
+
+        async def one(index: int, seg: bytes) -> None:
+            nonlocal skipped, failed, done
+            rms, _peak = _audio_level(seg)
+            if rms < SILENCE_RMS:
+                async with lock:
+                    skipped += 1
+                    done += 1
+                    logger.info("  第 %d/%d 段是静音（RMS=%.1f），跳过不送识别",
+                                index + 1, len(segments), rms)
+                    self_done = done
+                reporter.emit(
+                    start + int(span * self_done / len(segments)),
+                    f"语音识别中 {self_done}/{len(segments)} 段"
+                    + (f"（跳过静音 {skipped}）" if skipped else ""),
+                )
+                return
+
+            async with sem:
+                try:
+                    text = await _transcribe_segment(seg, credentials)
+                    async with lock:
+                        out[index] = text
+                except AsrUnavailable as exc:
+                    async with lock:
+                        failed += 1
+                        logger.warning("  第 %d/%d 段识别失败，跳过继续：%s",
+                                       index + 1, len(segments), str(exc)[:200])
+            async with lock:
+                done += 1
+                self_done = done
             reporter.emit(
-                start + int(span * index / len(segments)),
-                f"语音识别中 {index}/{len(segments)} 段",
+                start + int(span * self_done / len(segments)),
+                f"语音识别中 {self_done}/{len(segments)} 段"
+                + (f"（跳过静音 {skipped}）" if skipped else ""),
             )
-        return out
+
+        await asyncio.gather(*(one(i, s) for i, s in enumerate(segments)))
+        return out, skipped, failed
 
     try:
-        texts = asyncio.run(run_all())
+        texts, skipped, failed = asyncio.run(run_all())
     except AsrUnavailable:
         raise
     except Exception as exc:  # noqa: BLE001
         raise AsrUnavailable(f"语音听写失败：{exc}") from exc
+
+    usable = sum(1 for t in texts if t.strip())
+    logger.info(
+        "语音听写降级完成：%d 段中 %d 段有内容，跳过静音 %d 段，识别失败 %d 段",
+        len(segments), usable, skipped, failed,
+    )
+    if usable == 0:
+        raise AsrUnavailable(
+            "整段录音没有识别出任何文字。"
+            + (f"其中 {skipped} 段是静音（几乎没有声音）—— 请确认录音时麦克风是否正常工作；"
+               if skipped else "")
+            + (f"{failed} 段识别失败（网络或讯飞服务问题）。" if failed else "")
+        )
 
     # 预先算好每段的起止时间（段长不等，不能拿第 0 段去乘）
     offsets: list[tuple[int, int]] = []
@@ -939,6 +1650,214 @@ def classify_question(text_value: str) -> str:
     return "TECH" if _is_question(text_value) else "OTHER"
 
 
+# ---------------------------------------------------------------------------
+#  配对：把逐句对话压成「一问一答」
+# ---------------------------------------------------------------------------
+
+# 拼接回答片段时，后半段开头的这些词多半是口头连接词，拼起来反而别扭。
+# ⚠️ 刻意**不含**「所以 / 但是 / 因为 / 其实 / 我觉得」——
+#    那些是真正的逻辑连接和观点表达，去掉会丢意思。
+_FRAGMENT_LEAD_RE = re.compile(r"^(?:然后|就是|那个|这个|那么|完了|接着)\s*[，,]?\s*")
+
+
+@dataclass
+class QaPair:
+    """一问一答。question 为空表示候选人先开口（还没被提问）。"""
+
+    question: str
+    answer: str
+    question_type: str = ""
+    start_ms: int = 0
+
+
+def _join_fragments(parts: list[str]) -> str:
+    """
+    把同一角色的多段发言拼成一段自然的话。
+
+    拼接点最容易出问题：前一段末尾没有句末标点就直接接下一段，会黏成
+    「……做了数据迁移然后我负责的是……」——读起来断不开。所以：
+      - 前段末尾缺句末标点时补一个句号
+      - 后段开头的「然后 / 就是 / 那个」这类口头连接词抹掉
+    """
+    out = ""
+    for part in parts:
+        text_value = (part or "").strip()
+        if not text_value:
+            continue
+        if out:
+            text_value = _FRAGMENT_LEAD_RE.sub("", text_value).strip()
+            text_value = text_value.lstrip("，。！？、；：,.!?;:）)】》>")
+            if not text_value:
+                continue
+            if out[-1] not in "。！？；：!?;:":
+                out += "。"
+        out += text_value
+    return out.strip()
+
+
+def pair_qa_turns(utterances: list[Utterance]) -> list[QaPair]:
+    """
+    把逐句对话压成「一问一答」。
+
+    真实面试对话的形态决定了规则：
+      - **面试官会连问几句**（先问一句，候选人刚答一半又追问）→ 合并成同一个问题
+      - **候选人的回答被切成很多句** → 全部合并成一段，这正是用户要的"拼成一段"
+      - **候选人先开口**（自我介绍常常先于提问）→ question 留空，单独成条
+      - **面试官最后没有对应回答**（面试结束、反问环节）→ answer 留空
+    """
+    pairs: list[QaPair] = []
+    questions: list[str] = []
+    answers: list[str] = []
+    start_ms = 0
+    question_type = ""
+
+    def flush() -> None:
+        nonlocal questions, answers, start_ms, question_type
+        if not questions and not answers:
+            return
+        pairs.append(QaPair(
+            question=_join_fragments(questions),
+            answer=_join_fragments(answers),
+            question_type=question_type,
+            start_ms=start_ms,
+        ))
+        questions, answers = [], []
+        start_ms = 0
+        question_type = ""
+
+    for item in utterances:
+        text_value = (item.clean_text or item.text or "").strip()
+        if not text_value:
+            continue
+        if item.role == ROLE_INTERVIEWER:
+            # 已经攒了回答，说明上一轮问答结束了，先落一条
+            if answers:
+                flush()
+            if not questions:
+                start_ms = item.start_ms
+                question_type = item.question_type or ""
+            questions.append(text_value)
+        else:
+            answers.append(text_value)
+    flush()
+    return pairs
+
+
+def build_qa_text(pairs: list[QaPair]) -> str:
+    """
+    渲染成「面试官：/ 我：」交替的正文。
+
+    用 Markdown 的加粗标签：正文是当 Markdown 渲染的，
+    纯文本的「面试官：xxx」和「我：yyy」写在相邻两行会被合成**同一段**，
+    看起来就是「面试官：…… 我：……」黏在一起，读不出问答边界。
+    中间空一行 + 标签加粗，才能既分开又醒目。
+    """
+    blocks: list[str] = []
+    for pair in pairs:
+        if pair.question:
+            blocks.append(f"**面试官：**{pair.question}")
+        if pair.answer:
+            blocks.append(f"**我：**{pair.answer}")
+    return "\n\n".join(blocks)
+
+
+# 每组问答送进大模型时的字符上限。一组回答动辄上千字，攒太多会让模型丢细节。
+_QA_POLISH_BUDGET = 4000
+# 润色后长度低于原长这个比例就认为"模型把内容删过头了"，保留原文更稳。
+_QA_SHRINK_FLOOR = 0.35
+# 超过这个比例则认为模型在自行补充内容（幻觉），同样保留原文。
+_QA_GROW_CEILING = 1.35
+
+
+def polish_qa_by_llm(
+    pairs: list[QaPair],
+    *,
+    note_id: int,
+    reporter: ProgressReporter,
+    progress_range: tuple[int, int] = (86, 96),
+) -> list[QaPair]:
+    """
+    成段润色：「面试官问 + 候选人答」逐组改写成干净的书面表达。
+
+    为什么要在逐句清洗之外再做一遍：
+      逐句润色受「不合并也不拆分句子」的约束，看不到上下文，
+      所以「然后……然后……然后……」这种**跨句**的口头禅它改不动 ——
+      而那恰恰是用户觉得"还是有口语味"的主要原因。
+      这里把合并后的整段交给模型，它才可能把语序理顺、把重复合并。
+
+    容错：任何一组润色结果异常（空、删过头、明显加料）都退回原文，
+    保证这一步最差也只是"没变好"，不会"变坏"。
+    """
+    if not pairs:
+        return pairs
+
+    start, end = progress_range
+    span = max(1, end - start)
+
+    # 按字符预算分批，而不是固定条数 —— 有的组一句话，有的组上千字
+    batches: list[list[int]] = []
+    current: list[int] = []
+    current_len = 0
+    for index, pair in enumerate(pairs):
+        size = len(pair.question) + len(pair.answer)
+        if current and current_len + size > _QA_POLISH_BUDGET:
+            batches.append(current)
+            current, current_len = [], 0
+        current.append(index)
+        current_len += size
+    if current:
+        batches.append(current)
+
+    changed = 0
+    for batch_no, indexes in enumerate(batches, 1):
+        reporter.emit(start + int(span * batch_no / len(batches)),
+                      f"正在润色问答 {batch_no}/{len(batches)}")
+        payload = [
+            {"i": i, "q": pairs[i].question, "a": pairs[i].answer}
+            for i in indexes
+        ]
+        prompt = prompt_service.render(
+            "INTERVIEW_NOTE_QA_POLISH",
+            items=json.dumps(payload, ensure_ascii=False),
+        )
+        try:
+            data = _chat_json(prompt, biz_id=note_id, task_type="INTERVIEW_NOTE_QA_POLISH")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("第 %d 批问答润色失败，保留原文：%s", batch_no, exc)
+            continue
+
+        for entry in data.get("items") or []:
+            try:
+                target_index = int(entry.get("i"))
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= target_index < len(pairs)):
+                continue
+            pair = pairs[target_index]
+            new_q = (entry.get("q") or "").strip()
+            new_a = (entry.get("a") or "").strip()
+
+            # 问题：变短一点是好事（去掉口头语），变空或暴涨都退回
+            if new_q and len(new_q) >= max(4, len(pair.question) // 4):
+                if len(new_q) <= max(20, len(pair.question) * _QA_GROW_CEILING):
+                    pair.question = new_q
+
+            # 回答：做双向长度护栏
+            original_len = len(pair.answer)
+            if new_a and original_len:
+                ratio = len(new_a) / original_len
+                if _QA_SHRINK_FLOOR <= ratio <= _QA_GROW_CEILING:
+                    pair.answer = new_a
+                    changed += 1
+                else:
+                    logger.info("第 %d 组回答润色比例异常（%.2f），保留原文", target_index, ratio)
+            elif new_a and not original_len:
+                pair.answer = new_a
+
+    logger.info("问答润色完成：%d 组中 %d 组被改写", len(pairs), changed)
+    return pairs
+
+
 def build_note(
     utterances: list[Utterance],
     *,
@@ -1095,11 +2014,38 @@ def _make_reporter(emit: EmitFn, note_id: int) -> ProgressReporter:
 
 def run_generate_note(payload: dict[str, Any], emit: EmitFn) -> None:
     """
-    Java 侧建好 bb_interview_note 记录后调用这里。
+    入口：包一层 try/except，**把失败写回面经记录**，然后再抛给 SSE。
 
-    payload: noteId, filePath（相对上传目录）, fileName, company, position
+    为什么必须写回（这是真实踩过的坑）：
+    面经的状态是「双写」的 —— SSE 给前端实时看，数据库给刷新页面兜底。
+    但以前这里没有 try/except，流水线抛异常时**只有 SSE 报错**，
+    数据库里的记录永远停在「转写中」，刷新多少次都还在转。
+    用户看到的现象就是「卡住了」，而实际上 20 分钟前就已经失败了。
+
+    教训：凡是"把进度落库当作可靠性手段"的地方，**失败路径也必须落库**，
+    否则最需要看到结果的场景（失败）恰恰看不到。
     """
     note_id = int(payload.get("noteId") or 0)
+    try:
+        _generate_note(note_id, payload, emit)
+    except Exception as exc:  # noqa: BLE001
+        if note_id:
+            try:
+                _update_note(
+                    note_id,
+                    status=NOTE_STATUS_FAILED,
+                    progress=100,
+                    stage=f"失败：{type(exc).__name__}",
+                    errorMsg=f"{type(exc).__name__}: {exc}"[:1000],
+                )
+                logger.info("面经 #%s 已标记为失败", note_id)
+            except Exception as inner:  # noqa: BLE001
+                logger.error("写回面经失败状态时又出错：%s", inner)
+        raise
+
+
+def _generate_note(note_id: int, payload: dict[str, Any], emit: EmitFn) -> None:
+    """面经流水线本体。失败由外层的 run_generate_note 负责落库。"""
     if not note_id:
         raise ValueError("缺少 noteId")
 
@@ -1125,27 +2071,55 @@ def run_generate_note(payload: dict[str, Any], emit: EmitFn) -> None:
     role_source = ""
     utterances: list[Utterance] = []
     lfasr_note = ""
+    ost_note = ""
 
-    # ---- 1. 转写：优先 LFASR，失败自动降级 ----
-    lfasr_credentials = resolve_lfasr_credentials()
-    if lfasr_credentials:
+    # ---- 1. 转写：优先「极速录音转写」，再退「语音转写」，最后退「语音听写」 ----
+    #
+    # 三级顺序是有讲究的：
+    #   极速录音转写（ost）—— 服务端异步，1 小时音频约 1 分钟，自带角色分离 ✅ 首选
+    #   语音转写（lfasr）  —— 同样异步且有角色分离，但慢一些；留给只开了这个服务的账号
+    #   语音听写（iat）    —— 降级兜底，必须按 1 倍速发送音频（30 分钟录音要 30 分钟），
+    #                         而且没有说话人信息，只能靠大模型事后推断角色。
+    ost_credentials = resolve_ost_credentials()
+    if ost_credentials:
         try:
-            utterances = transcribe_with_lfasr(audio_path, lfasr_credentials, reporter=reporter)
-            engine = "LFASR"
-            role_source = "LFASR"
-        except LfasrUnavailable as exc:
-            logger.warning("语音转写不可用，降级为语音听写：%s", exc)
-            lfasr_note = str(exc)
+            reporter.emit(5, "使用讯飞极速录音转写（长音频·角色分离）")
+            utterances = transcribe_with_ost(audio_path, reporter=reporter,
+                                             credentials=ost_credentials)
+            engine = "OST"
+            role_source = "OST"
+        except OstUnavailable as exc:
+            logger.warning("极速录音转写不可用：%s", exc)
+            ost_note = str(exc)
         except Exception as exc:  # noqa: BLE001
-            logger.exception("语音转写异常，降级为语音听写")
-            lfasr_note = f"{type(exc).__name__}: {exc}"
+            logger.exception("极速录音转写异常，尝试下一级")
+            ost_note = f"{type(exc).__name__}: {exc}"
     else:
-        lfasr_note = ("没有找到【语音转写】的专用凭据（讯飞每个服务的 APIKey/APISecret 是独立的）。"
-                      "到「AI 配置」里新增一条 ASR 能力、厂商选「讯飞语音转写」的配置即可启用。")
-        logger.info("未配置语音转写凭据，直接使用语音听写降级模式")
+        ost_note = ("没有找到「极速录音转写」的凭据（讯飞每个服务的 APIKey/APISecret 是独立的）。"
+                    "到「AI 配置」新增一条 ASR 能力、厂商选「极速录音转写大模型（角色分离）」即可启用。")
+        logger.info("未配置极速录音转写凭据，尝试语音转写")
 
     if not utterances:
-        reporter.emit(5, "使用语音听写模式（无说话人分离）")
+        lfasr_credentials = resolve_lfasr_credentials()
+        if lfasr_credentials:
+            try:
+                reporter.emit(5, "使用讯飞语音转写（长音频·角色分离）")
+                utterances = transcribe_with_lfasr(audio_path, lfasr_credentials, reporter=reporter)
+                engine = "LFASR"
+                role_source = "LFASR"
+            except LfasrUnavailable as exc:
+                logger.warning("语音转写不可用，降级为语音听写：%s", exc)
+                lfasr_note = str(exc)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("语音转写异常，降级为语音听写")
+                lfasr_note = f"{type(exc).__name__}: {exc}"
+        else:
+            lfasr_note = ("没有找到【语音转写】的专用凭据（讯飞每个服务的 APIKey/APISecret 是独立的）。"
+                          "到「AI 配置」里新增一条 ASR 能力、厂商选「讯飞语音转写」的配置即可启用。")
+            logger.info("未配置语音转写凭据，直接使用语音听写降级模式")
+
+    if not utterances:
+        reporter.emit(5, "降级：使用语音听写模式（无说话人分离，且需按 1 倍速处理）")
         utterances = transcribe_with_iat(audio_path, reporter=reporter)
         engine = "IAT"
         role_source = "LLM"
@@ -1172,7 +2146,19 @@ def run_generate_note(payload: dict[str, Any], emit: EmitFn) -> None:
     )
 
     # ---- 2. 角色判定 ----
-    if role_source == "LFASR":
+    if role_source == "OST" and _LAST_OST_PIECES > 1:
+        # 极速转写分片上传时，每片的说话人编号是独立分配的
+        #（编号已按「片号*100 + 片内编号」隔离），所以**按片分别问大模型**
+        # 「这一片里谁是面试官」。一次全问容易被多个编号绕晕。
+        groups: dict[int, list[Utterance]] = {}
+        for item in utterances:
+            groups.setdefault(item.speaker_id // 100, []).append(item)
+        logger.info("极速转写分了 %d 片，逐片判定角色", len(groups))
+        for piece_index, group in sorted(groups.items()):
+            mapping = map_speakers_by_llm(group, note_id=note_id, reporter=reporter)
+            for item in group:
+                item.role = mapping.get(item.speaker_id) or ROLE_FALLBACK
+    elif role_source in ("OST", "LFASR"):
         # 引擎已经切好句并给出说话人编号，只需要把编号映射到"面试官/我"
         mapping = map_speakers_by_llm(utterances, note_id=note_id, reporter=reporter)
         for item in utterances:
@@ -1217,6 +2203,27 @@ def run_generate_note(payload: dict[str, Any], emit: EmitFn) -> None:
     if not isinstance(questions, list):
         questions = []
 
+    # ---- 5b. 配对成「一问一答」正文 ----
+    #
+    # 用户要读的是「面试官：/ 我：」这样一问一答、且把**同一问题的多段回答合并成一段**
+    # 的形式，而不是逐句流水账。配对是纯确定性的（不依赖大模型），
+    # 所以即使后面的润色失败，正文也一定出得来 —— 这是刻意的：正文不能依赖 LLM。
+    pairs = pair_qa_turns(utterances)
+    logger.info("面经配对：%d 句 → %d 组问答", len(utterances), len(pairs))
+
+    # ---- 5c. 成段润色 ----
+    #
+    # 逐句润色看不到上下文，改不动跨句的"然后……然后……"；
+    # 这里拿到合并后的整段回答，才可能理顺语序、合并重复、去掉口头禅。
+    # 失败时自动退回配对原文（见函数内的双向长度护栏）。
+    try:
+        pairs = polish_qa_by_llm(pairs, note_id=note_id, reporter=reporter)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("问答成段润色失败，使用配对原文：%s", exc)
+
+    qa_text = build_qa_text(pairs)
+    logger.info("面经正文：%d 组问答，共 %d 字", len(pairs), len(qa_text))
+
     title = result["title"] or _default_title(note)
     _save_turns(note_id, utterances)
     _update_note(
@@ -1226,17 +2233,22 @@ def run_generate_note(payload: dict[str, Any], emit: EmitFn) -> None:
         stage="已完成",
         title=title[:200],
         summary=result["summary"],
-        content=result["content"],
+        # content 放配对问答正文（这是面经的主体，界面上「面经」页签直接渲染它）
+        content=qa_text,
+        # 大模型那份 Markdown 复盘（面试流程/问题要点/建议）留档备查，
+        # 不放进正文 —— 它和上面的问答正文有重叠，混在一起反而难读。
+        rawJson={"summaryMarkdown": result["content"]},
         questionsJson=questions,
         highlightsJson=result["highlights"] if isinstance(result["highlights"], list) else [],
         turnCount=len(utterances),
-        questionCount=sum(1 for u in utterances if u.role == ROLE_INTERVIEWER),
+        # 问题数按「问答组」算，比"面试官说了几句"更贴近用户认知
+        questionCount=sum(1 for p in pairs if p.question),
         errorMsg="",
     )
 
     logger.info(
-        "面经 #%s 完成：引擎=%s 角色来源=%s 句数=%d 问题数=%d",
-        note_id, engine, role_source, len(utterances), len(questions),
+        "面经 #%s 完成：引擎=%s 角色来源=%s 句数=%d 问答组=%d",
+        note_id, engine, role_source, len(utterances), len(pairs),
     )
     emit("done", {
         "noteId": note_id,
@@ -1244,10 +2256,11 @@ def run_generate_note(payload: dict[str, Any], emit: EmitFn) -> None:
         "engine": engine,
         "roleSource": role_source,
         "turnCount": len(utterances),
-        "questionCount": len(questions),
+        "questionCount": sum(1 for p in pairs if p.question),
         "durationMs": duration_ms,
-        "degraded": role_source != "LFASR",
-        "degradeReason": lfasr_note,
+        # 只有引擎原生给了角色（OST/LFASR）才算没降级；IAT 是靠大模型猜的
+        "degraded": role_source not in ("OST", "LFASR"),
+        "degradeReason": ost_note or lfasr_note,
     })
 
 

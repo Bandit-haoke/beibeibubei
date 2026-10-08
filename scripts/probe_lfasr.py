@@ -18,7 +18,7 @@ import time
 import urllib.parse
 import urllib.request
 
-sys.path.insert(0, r'E:\学习资源\背书工具\beibei-agent')
+sys.path.insert(0, r'<项目根目录>\beibei-agent')
 
 from app.services.asr import resolve_xfyun_credentials  # noqa: E402
 

@@ -39,6 +39,8 @@ public class InterviewNote implements Serializable {
     /** 失败 */
     public static final int STATUS_FAILED = 9;
 
+    /** 转写引擎：讯飞【极速录音转写大模型】，带原生角色分离，速度最快（首选） */
+    public static final String ENGINE_OST = "OST";
     /** 转写引擎：讯飞语音转写，带原生角色分离 */
     public static final String ENGINE_LFASR = "LFASR";
     /** 转写引擎：讯飞语音听写（降级路径，无角色分离） */

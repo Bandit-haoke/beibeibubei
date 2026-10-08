@@ -1,5 +1,6 @@
 package com.beibei.service;
 
+import com.beibei.entity.AsyncTask;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
@@ -58,9 +59,38 @@ public class InterviewNoteRunner {
             agentStream.postStream("/api/v1/interview-note/generate", payload,
                     event -> handleEvent(taskId, noteId, event), STREAM_TIMEOUT_SECONDS);
             log.info("面经任务 #{} 的 SSE 流已结束", taskId);
+            failIfStillRunning(taskId);
         } catch (Exception e) {
             log.error("面经任务 #{} 失败", taskId, e);
             taskService.fail(taskId, friendly(e));
+        }
+    }
+
+    /**
+     * SSE 流正常结束（没抛异常）时，检查任务是否真的收到了终态。
+     *
+     * <p>为什么需要这一步：{@code postStream} 只在**抛异常**时才走 catch 分支。
+     * 如果 Python 侧异常退出、或终态事件在传输中丢了，流会"正常"结束 ——
+     * 任务就会**永远停在「运行中」**，前端进度条一直转，用户以为卡住了。
+     * 这是实际发生过的：一次 30 分钟的转写失败后，任务在「运行中 5%」停了 20 多分钟。
+     *
+     * <p>所以补一道兜底：流结束了、任务却还没进终态，一律判失败。
+     */
+    private void failIfStillRunning(long taskId) {
+        try {
+            var task = taskService.get(taskId);
+            if (task == null) {
+                return;
+            }
+            int status = task.getStatus();
+            if (status == AsyncTask.STATUS_RUNNING || status == AsyncTask.STATUS_PENDING) {
+                log.warn("面经任务 #{} 的 SSE 流已结束但任务仍是 {} 态，判为失败", taskId, status);
+                taskService.fail(taskId,
+                        "智能体流已结束但没有返回结果（可能是智能体侧异常退出）。"
+                                + "请查看 beibei-agent 日志与「系统设置 → 健康自检」。");
+            }
+        } catch (Exception e) {
+            log.warn("检查面经任务 #{} 终态失败：{}", taskId, e.getMessage());
         }
     }
 

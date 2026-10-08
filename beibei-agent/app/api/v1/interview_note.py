@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from app.core.logging import get_logger
 from app.core.security import verify_internal_token
 from app.core.sse import stream_from_worker
-from app.services.interview_note import probe_lfasr, run_generate_note
+from app.services.interview_note import probe_lfasr, probe_ost, run_generate_note
 
 logger = get_logger(__name__)
 
@@ -44,11 +44,24 @@ class ProbeRequest(BaseModel):
     providerId: int | None = Field(default=None, description="要测的 AI 配置 id，留空则自动挑一条")
 
 
-@router.post("/interview-note/probe", summary="测试语音转写凭据（只调 prepare，不消耗转写时长）")
+@router.post("/interview-note/probe", summary="测试语音转写凭据（只上传 1 秒静音，不消耗转写时长）")
 def interview_note_probe(
     req: ProbeRequest, _: None = Depends(verify_internal_token)
 ) -> dict:
-    return probe_lfasr(req.providerId)
+    """
+    优先测「极速录音转写」（首选引擎），不可用再测「语音转写」，
+    两个结果都返回，方便前端说清楚"到底缺哪个配置"。
+    """
+    ost = probe_ost()
+    if ost.get("ok"):
+        return {**ost, "engine": "OST"}
+
+    lfasr = probe_lfasr(req.providerId)
+    if lfasr.get("ok"):
+        return {**lfasr, "engine": "LFASR",
+                "message": f"极速录音转写不可用（{ost.get('message')}）；语音转写可用。"}
+
+    return {**ost, "engine": "OST", "lfasrMessage": lfasr.get("message")}
 
 
 @router.post("/interview-note/generate", summary="把面试录音整理成面经（SSE 推进度）")

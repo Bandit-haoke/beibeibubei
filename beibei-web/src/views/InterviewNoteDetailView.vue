@@ -242,12 +242,19 @@ function roleClass(role: number): string {
   return role === 1 ? 'role-interviewer' : 'role-me'
 }
 
+const ENGINE_TEXT: Record<string, string> = {
+  OST: '讯飞极速录音转写 · 原生角色分离',
+  LFASR: '讯飞语音转写 · 原生角色分离',
+  IAT: '讯飞语音听写 · 大模型推断角色',
+}
+
+/** 引擎原生给了角色才算"没降级" */
+const isNativeRole = computed(() => note.value?.engine === 'OST' || note.value?.engine === 'LFASR')
+
 function engineText(): string {
   const n = note.value
   if (!n?.engine) return '-'
-  return n.engine === 'LFASR'
-    ? '讯飞语音转写 · 原生角色分离'
-    : '讯飞语音听写 · 大模型推断角色'
+  return ENGINE_TEXT[n.engine] || n.engine
 }
 </script>
 
@@ -325,15 +332,15 @@ function engineText(): string {
 
     <el-alert
       v-if="note?.status === 4"
-      :type="note.roleSource === 'LFASR' ? 'success' : 'warning'"
+      :type="isNativeRole ? 'success' : 'warning'"
       :closable="false"
       show-icon
       class="engine"
     >
       <template #title>角色来源：{{ engineText() }}</template>
-      <div v-if="note.roleSource !== 'LFASR'" class="engine-hint">
+      <div v-if="!isNativeRole" class="engine-hint">
         本次没有说话人分离，角色由大模型按内容推断，多人抢话时可能不准，可在「逐句对话」里核对。
-        到「AI 配置」新增一条「讯飞语音转写」配置即可启用高精度分离。
+        到「AI 配置」新增一条「极速录音转写大模型」配置即可启用高精度分离。
       </div>
     </el-alert>
 

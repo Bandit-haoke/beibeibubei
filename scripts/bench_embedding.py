@@ -8,7 +8,9 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, r"E:\学习资源\背书工具\beibei-agent")
+import pathlib as _pl  # noqa: E402
+ROOT = _pl.Path(__file__).resolve().parents[1]  # 本脚本位于 <root>/scripts/
+sys.path.insert(0, str(ROOT / 'beibei-agent'))
 sys.stdout.reconfigure(encoding="utf-8")
 
 from sqlalchemy import text  # noqa: E402

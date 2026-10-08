@@ -6,7 +6,9 @@
 """
 import sys
 
-sys.path.insert(0, r'E:\学习资源\背书工具\beibei-agent')
+import pathlib as _pl  # noqa: E402
+ROOT = _pl.Path(__file__).resolve().parents[1]  # 本脚本位于 <root>/scripts/
+sys.path.insert(0, str(ROOT / 'beibei-agent'))
 
 from app.services.interview_note import (  # noqa: E402
     _is_question,
@@ -20,8 +22,9 @@ CASES = [
     ('啊，这个这个问题，我我我觉得是这样的。', '这个问题，我觉得是这样的。'),
     ('额……就是说，缓存穿透是是指查询一个不存在的数据。',
      '缓存穿透是是指查询一个不存在的数据。'),
+    # 「然后呢」是纯口头禅，已加入清洗列表（早期用例曾期望保留，那是错的）
     ('然后呢，嗯，我们当时用的是 Redis，对，Redis。',
-     '然后呢，我们当时用的是 Redis，对，Redis。'),
+     '我们当时用的是 Redis，对，Redis。'),
     ('哈哈哈，这个我确实不太清楚。', '哈，这个我确实不太清楚。'),
     ('我们项目里用到了 Spring Boot，还有，那个，MyBatis。',
      '我们项目里用到了 Spring Boot，还有，MyBatis。'),
