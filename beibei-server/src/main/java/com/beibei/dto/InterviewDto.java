@@ -48,6 +48,8 @@ public final class InterviewDto {
             String targetPosition,
             Integer status,
             String errorMsg,
+            /** AI 从简历中识别出的候选人姓名，识别不到为空串 */
+            String candidateName,
             Integer skillCount,
             Integer projectCount,
             Integer riskCount,

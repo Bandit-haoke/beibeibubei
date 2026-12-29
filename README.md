@@ -76,7 +76,7 @@ AI 按要点判分并溯源 → 错题按艾宾浩斯曲线复习。
 # 1. 建库（26 张表 + 初始配置）
 python scripts/apply_sql.py docs/sql/schema.sql docs/sql/init_data.sql \
                             docs/sql/interview.sql docs/sql/interview_prompt_v2.sql \
-                            docs/sql/interview_note.sql
+                            docs/sql/interview_prompt_v3.sql docs/sql/interview_note.sql
 
 # 2. Python 环境
 conda create -n beibei python=3.11 -y && conda activate beibei

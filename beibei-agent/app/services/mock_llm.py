@@ -22,6 +22,14 @@ import random
 import re
 from typing import Any
 
+from app.services.job_profile import (
+    DEFAULT_JOB_TITLE,
+    extract_skill_section,
+    extract_target_position,
+    guess_name_from_text,
+    is_non_tech,
+)
+
 logger = logging.getLogger(__name__)
 
 # 句末标点：中英文都覆盖
@@ -590,6 +598,20 @@ _RISK_WORDS = ("精通", "熟练掌握", "架构", "主导", "负责整体", "�
                "千万级", "从 0 到 1", "亿级", "优化了", "提升了")
 
 
+def _is_tech_text(text: str) -> bool:
+    """是否包含编程/技术栈词（非技术岗在 Mock 提问时用来过滤）。"""
+    low = (text or "").lower()
+    if not low:
+        return False
+    for word in _TECH_WORDS:
+        if word.lower() in low:
+            return True
+    for alias in _TECH_ALIASES:
+        if alias in low:
+            return True
+    return any(k in low for k in ("编程", "算法", "代码", "数据库", "框架", "源码", "jvm", "并发"))
+
+
 def _mock_skills(text: str, limit: int = 12) -> list[str]:
     """从简历原文里捞技术名词，按技术词表顺序去重。"""
     lowered = text.lower()
@@ -603,17 +625,32 @@ def _mock_skills(text: str, limit: int = 12) -> list[str]:
     return found[:limit]
 
 
+# 非技术岗位常见能力词：Mock 模式下用来从非技术简历里捞「技能」
+_NON_TECH_WORDS = (
+    "人力资源管理", "人力资源", "招聘", "面试", "结构化面试", "校园招聘", "社会招聘",
+    "培训", "员工培训", "绩效", "绩效考核", "绩效面谈", "薪酬", "薪酬福利", "社保",
+    "公积金", "劳动法", "劳动合同", "员工关系", "组织发展", "人才盘点", "企业文化",
+    "考勤", "入离职", "人事档案", "行政", "公文写作", "会议组织", "档案管理",
+    "采购", "供应商管理", "财务分析", "会计核算", "财务报表", "税务", "审计",
+    "项目管理", "需求分析", "数据分析", "用户运营", "活动策划", "内容运营",
+    "市场调研", "市场营销", "品牌推广", "销售", "客户关系", "合同管理", "合规",
+    "Excel", "Office", "WPS", "PPT", "Visio", "SAP", "HRIS", "钉钉", "飞书",
+    "英语", "沟通协调", "团队协作", "跨部门协作", "抗压能力",
+)
+
+
 def _resume_parse(prompt: str) -> dict[str, Any]:
     """从简历原文抽一份结构化档案（规则法）。"""
     raw = _parse_text_field(prompt, "简历原文") or prompt
+    target_position = (
+        _parse_text_field(prompt, "意向岗位")
+        or extract_target_position(raw)
+        or ""
+    ).strip()
+    non_tech = is_non_tech(target_position)
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
 
-    name = ""
-    for ln in lines[:6]:
-        candidate = re.sub(r"[\s|·•]+", "", ln)
-        if 2 <= len(candidate) <= 4 and all("\u4e00" <= ch <= "\u9fff" for ch in candidate):
-            name = candidate
-            break
+    name = guess_name_from_text(raw)
 
     years = 0
     ym = re.search(r"(\d+)\s*年(?:以上)?(?:工作)?经验", raw)
@@ -632,24 +669,44 @@ def _resume_parse(prompt: str) -> dict[str, Any]:
         school = sm.group(1)
 
     major = ""
-    mm = re.search(r"(计算机科学与技术|软件工程|信息管理|电子信息工程|网络工程|通信工程|人工智能|数据科学)", raw)
+    mm = re.search(r"(计算机科学与技术|软件工程|信息管理|电子信息工程|网络工程|通信工程|人工智能|数据科学|人力资源管理|工商管理|市场营销|会计学|财务管理|行政管理|教育学|心理学)", raw)
     if mm:
         major = mm.group(1)
 
-    skills = _mock_skills(raw)
+    if non_tech:
+        # 非技术岗：不把简历里出现的 Java 等技术词当技能，改从「技能」栏目与岗位词表里取
+        tech_terms = {w.lower() for w in _TECH_WORDS} | {w.lower() for w in _TECH_ALIASES}
+        tech_terms |= {w.lower() for w in _mock_skills(raw, limit=50)}
+        skills = []
+        for item in extract_skill_section(raw):
+            low = item.lower()
+            if any(t and (t in low or low in t) for t in tech_terms):
+                continue
+            if item not in skills:
+                skills.append(item)
+        for item in _NON_TECH_WORDS:
+            if item.lower() in raw.lower() and item not in skills:
+                skills.append(item)
+        skills = skills[:12]
+    else:
+        skills = _mock_skills(raw)
 
     projects: list[dict[str, Any]] = []
+    tech_line_words = [w.lower() for w in _TECH_WORDS] + list(_TECH_ALIASES)
     for line in lines:
         if not any(k in line for k in ("项目", "系统", "平台")) or len(line) < 8:
+            continue
+        if non_tech and any(w in line.lower() for w in tech_line_words):
+            # 非技术岗：项目经历里纯编程/框架类条目跳过，免得面试官又绕着 Java 问
             continue
         if len(projects) >= 4:
             break
         title = re.split(r"[：:，,。.、]", line)[0][:40]
-        stack = [s for s in skills if s.lower() in line.lower()]
+        stack = [] if non_tech else [s for s in skills if s.lower() in line.lower()]
         period_match = re.search(r"20\d{2}[.\-/年]\d{1,2}", line)
         projects.append({
             "name": title,
-            "role": "开发" if "开发" in line else "",
+            "role": "开发" if not non_tech and "开发" in line else "",
             "period": period_match.group(0) if period_match else "",
             "techStack": stack,
             "highlights": [line[:120]],
@@ -665,8 +722,8 @@ def _resume_parse(prompt: str) -> dict[str, Any]:
         "school": school,
         "major": major,
         "currentCompany": "",
-        "currentTitle": "Java 开发工程师" if "Java" in raw else "",
-        "targetPosition": "Java 后端开发工程师" if "Java" in raw else "",
+        "currentTitle": "",
+        "targetPosition": target_position,
         "skills": skills,
         "projects": projects,
         "workExperience": [],
@@ -700,16 +757,72 @@ def _interview_skills_from_profile(prompt: str) -> tuple[list[str], list[str], l
     return skills, projects, risks
 
 
+_NON_TECH_BEHAVIOR_BANK = [
+    "请先做一个自我介绍，重点讲讲你和这个岗位最相关的经历与优势。",
+    "你如何理解这个岗位的核心职责？过去哪段经历最能证明你适合它？",
+    "讲一次你需要同时处理多个紧急任务的经历，你是怎么安排优先级的？",
+    "如果你发现一位核心员工近期状态明显下滑、有离职倾向，你会怎么处理？",
+    "你如何设计一套公平有效的筛选或评估流程？每个环节分别考察什么？",
+    "当相关人员对某个人选或方案意见不一致时，你通常如何推动达成决策？",
+    "请分享一次你主导的流程优化或改进，前后效果你是如何衡量的？",
+    "你如何用数据或指标评估自己工作的效果？请举一个具体例子。",
+    "说一下你处理过的最棘手的一次冲突或沟通难题，你扮演了什么角色？",
+    "如果入职后发现现有制度存在明显漏洞，你会怎么推进改进？",
+    "结合简历中的一段经历，讲讲你遇到过最大的挫折，以及从中学到了什么？",
+    "未来一年你希望在这个岗位上取得什么成长？你会如何规划？",
+    "请举一个你必须说服他人接受你观点的例子，你是怎么做的？",
+    "如果让你从零搭建一项岗位相关工作，你会先做什么、后做什么？",
+    "你如何看待工作压力？讲一次你在压力下保持质量的经历。",
+]
+
+
+def _asked_questions_from_prompt(asked_block: str) -> list[str]:
+    asked: list[str] = []
+    for line in asked_block.splitlines():
+        m = re.match(r"^\s*\d+\.\s*(.+)$", line)
+        if m:
+            asked.append(m.group(1).strip())
+    return asked
+
+
+def _norm_q(text: str) -> str:
+    return re.sub(r"[\s，。？！、；：,.?!;:（）()\[\]【】\"'“”‘’]", "", str(text or "")).lower()
+
+
+def _q_asked(candidate: str, asked: list[str]) -> bool:
+    nc = _norm_q(candidate)
+    for old in asked:
+        no = _norm_q(old)
+        if not no:
+            continue
+        if nc == no or (len(nc) >= 8 and len(no) >= 8 and (nc in no or no in nc)):
+            return True
+    return False
+
+
 def _interview_ask(prompt: str) -> dict[str, Any]:
-    """按轮次轮换提问：自我介绍 → 项目追问 → 技能八股 → 风险点核实。"""
+    """按轮次轮换提问：自我介绍 → 项目追问 → 技能/岗位问题 → 风险点核实，且绝不重复。"""
     m = re.search(r"这是第\s*(\d+)\s*轮", prompt)
     turn_no = int(m.group(1)) if m else 1
 
+    job_title = (_parse_text_field(prompt, "目标岗位") or "").strip() or DEFAULT_JOB_TITLE
+    non_tech = is_non_tech(job_title)
     skills, projects, risks = _interview_skills_from_profile(prompt)
+    if non_tech:
+        # 旧简历可能按技术岗解析过，这里再过滤一次，避免 HR 面试官张口问 Java
+        skills = [s for s in skills if not _is_tech_text(s)]
+        projects = [p for p in projects if not _is_tech_text(p)]
     asked_block = _parse_text_field(prompt, "已问过的问题") or ""
-    asked_count = len(re.findall(r"^\s*\d+\.", asked_block, re.M))
+    asked = _asked_questions_from_prompt(asked_block)
 
-    if turn_no == 1:
+    if turn_no == 1 and not asked:
+        if non_tech:
+            return {
+                "question": "请先做一个自我介绍，重点讲讲你和这个岗位最相关的经历与优势。",
+                "type": "INTRO",
+                "basedOn": "简历开头",
+                "expects": ["个人背景", "相关经历", "岗位优势"],
+            }
         return {
             "question": "先做个自我介绍吧，重点讲一下你最近一段工作/项目里主要负责什么。",
             "type": "INTRO",
@@ -717,31 +830,68 @@ def _interview_ask(prompt: str) -> dict[str, Any]:
             "expects": ["教育背景", "技术栈", "最近一段经历", "自己负责的部分"],
         }
 
-    # 第 2~3 轮先追问项目，之后技能与风险点交替
-    pool: list[tuple[str, str]] = []
-    for i, proj in enumerate(projects):
+    pool: list[tuple[str, str, str]] = []   # (question, type, basedOn)
+    for proj in projects:
         pool.append((
             f"你简历里的《{proj}》，能展开讲讲你具体做了哪部分吗？"
-            f"遇到的最大技术难点是什么，最后怎么解决的？",
+            f"遇到的最大挑战是什么，最后怎么解决的？",
+            "PROJECT",
             proj,
         ))
-    for skill in skills:
-        pool.append((
-            f"你简历里写了 {skill}，说说你在项目里是怎么用它的？"
-            f"如果让你重新设计一遍，你会改哪里？",
-            skill,
-        ))
-    for risk in risks:
-        pool.append((
-            f"简历里提到「{risk}」，能用一个具体的例子说明吗？"
-            f"当时的数据或指标是多少？",
-            risk,
-        ))
-    if not pool:
-        pool = [("讲讲你最近解决过的一个线上问题，从发现到修复的完整过程。", "")]
+    if non_tech:
+        for skill in skills:
+            pool.append((
+                f"你提到了「{skill}」方面的能力，能举一个具体例子说明你是怎么运用它的吗？结果如何？",
+                "BEHAVIOR",
+                skill,
+            ))
+        for q in _NON_TECH_BEHAVIOR_BANK:
+            pool.append((q, "BEHAVIOR", ""))
+        for risk in risks:
+            pool.append((
+                f"简历里提到「{risk}」，能用一个具体的例子说明吗？当时的数据或结果是多少？",
+                "FOLLOWUP",
+                risk,
+            ))
+    else:
+        for skill in skills:
+            pool.append((
+                f"你简历里写了 {skill}，说说你在项目里是怎么用它的？"
+                f"如果让你重新设计一遍，你会改哪里？",
+                "TECH",
+                skill,
+            ))
+        for risk in risks:
+            pool.append((
+                f"简历里提到「{risk}」，能用一个具体的例子说明吗？"
+                f"当时的数据或指标是多少？",
+                "FOLLOWUP",
+                risk,
+            ))
+        for q in (
+            "讲一次你排查线上问题的经历，从发现到定位再到修复的完整过程是什么？",
+            "如果系统突然变慢，你会按什么顺序排查？每一步看哪些指标？",
+            "说一个你为了性能或稳定性做过的取舍，为什么这么选？",
+            "讲一次你和团队在技术方案上有分歧的经历，最后怎么定的？",
+        ):
+            pool.append((q, "SCENARIO", ""))
 
-    question, based_on = pool[asked_count % len(pool)]
-    qtype = "PROJECT" if based_on in projects else ("FOLLOWUP" if based_on in risks else "TECH")
+    if not pool:
+        pool = [(
+            "讲讲你最近解决过的一个问题，从发现到解决的完整过程是什么？",
+            "SCENARIO",
+            "",
+        )]
+
+    picked = next(((q, t, b) for q, t, b in pool if not _q_asked(q, asked)), None)
+    if picked is None:
+        # 题库都被问完了：用轮次编号加一个不同角度的通用问题（面试最多 20 轮，通常走不到）
+        picked = (
+            f"换个角度，请你结合一段具体经历，谈谈你在{turn_no}轮里最想突出的一项能力，以及它是如何体现的？",
+            "BEHAVIOR",
+            "",
+        )
+    question, qtype, based_on = picked
     return {
         "question": question,
         "type": qtype,
@@ -752,53 +902,86 @@ def _interview_ask(prompt: str) -> dict[str, Any]:
 
 def _interview_eval(prompt: str) -> dict[str, Any]:
     """评分：回答长度 + 与期望要点/简历关键词的重合度。"""
+    job_title = (_parse_text_field(prompt, "目标岗位") or "").strip()
+    non_tech = is_non_tech(job_title)
     answer = _parse_text_field(prompt, "候选人回答") or ""
     expects_block = _parse_text_field(prompt, "期望覆盖的要点") or ""
     evidence = _parse_text_field(prompt, "简历相关原文") or ""
+    if expects_block.strip() in ("（未指定）", "未指定"):
+        expects_block = ""
+    if "不是针对简历" in evidence:
+        evidence = ""
 
+    answer_low = answer.lower()
     answer_terms = set(_terms(answer, limit=30))
+    expects_terms = set(_terms(expects_block, limit=20)) if expects_block else set()
     key_terms = set(_terms(expects_block + evidence, limit=30))
-    hit = answer_terms & key_terms
-    overlap = len(hit) / max(1, len(key_terms))
+    # 中文分词很粗，直接做子串命中更可靠：答案里出现要点原词就算命中
+    hit = {t for t in key_terms if t and t.lower() in answer_low}
+    hit |= (answer_terms & key_terms)
+    hit |= {t for t in key_terms if any(a and (a in t or t in a) for a in answer_terms)}
+    if key_terms:
+        overlap_all = len(hit) / len(key_terms)
+        overlap_expects = 0.0
+        if expects_terms:
+            eh = {t for t in expects_terms if t and t.lower() in answer_low}
+            overlap_expects = len(eh) / len(expects_terms)
+        overlap = max(overlap_all, overlap_expects)
+        if overlap > 0:
+            overlap = min(1.0, overlap * 1.2)   # 命中少量要点时别把总分压得太死
+    else:
+        overlap = 0.0
 
     length = len(answer)
-    if length >= 220:
-        length_score = 90
-    elif length >= 120:
-        length_score = 78
-    elif length >= 60:
-        length_score = 62
-    elif length >= 25:
-        length_score = 45
+    if length >= 240:
+        length_score = 88
+    elif length >= 150:
+        length_score = 80
+    elif length >= 80:
+        length_score = 68
+    elif length >= 40:
+        length_score = 54
+    elif length >= 18:
+        length_score = 40
     else:
         length_score = 28
 
-    specificity = min(100, int(length_score * 0.6 + overlap * 100 * 0.4))
-    tech = min(100, int(50 + overlap * 100 * 0.5)) if answer_terms else 30
-    structure = 85 if any(w in answer for w in ("首先", "其次", "然后", "最后", "第一步", "背景")) else length_score
-    consistency = 88  # 规则法无法真正核对，给中性偏上
-    relevance = min(100, int(length_score * 0.5 + overlap * 100 * 0.5))
+    structured = any(w in answer for w in ("首先", "其次", "然后", "最后", "第一步", "背景", "结果"))
+    structure = 85 if structured else min(78, length_score + 6)
+    if key_terms:
+        relevance = min(100, int(length_score * 0.45 + overlap * 100 * 0.55))
+        professional = min(100, int(55 + overlap * 45))
+    else:
+        # 没有明确要点时，不因为「没命中关键词」惩罚候选人
+        relevance = min(100, int(length_score * 0.85 + (8 if structured else 0)))
+        professional = min(100, int(55 + (length_score - 40) * 0.6))
+    professional = max(30, professional)
+    specificity = max(25, min(100, int(length_score * 0.55 + overlap * 100 * 0.45)))
+    consistency = 88
 
     scores = {
-        "techAccuracy": max(0, min(100, tech)),
+        "techAccuracy": max(0, min(100, professional)),
         "specificity": max(0, min(100, specificity)),
         "structure": max(0, min(100, structure)),
         "consistency": consistency,
         "relevance": max(0, min(100, relevance)),
     }
-    total = round(sum(scores.values()) / len(scores))
+    weights = {"techAccuracy": 0.3, "specificity": 0.25, "structure": 0.15,
+               "consistency": 0.15, "relevance": 0.15}
+    total = round(sum(scores[k] * w for k, w in weights.items()))
 
     problems: list[str] = []
     good: list[str] = []
-    if length < 60:
+    if length < 40:
         problems.append("回答过短，只有结论没有过程，面试官无法判断深度")
     else:
         good.append(f"回答长度 {length} 字，展开程度可以")
-    if overlap > 0:
-        good.append("命中关键要点：" + "、".join(sorted(hit)[:5]))
-    else:
-        problems.append("没有提到问题关心的关键技术点")
-    if not any(w in answer for w in ("首先", "其次", "然后", "背景", "结果")):
+    if key_terms:
+        if overlap > 0:
+            good.append("命中关键要点：" + "、".join(sorted(hit)[:5]))
+        else:
+            problems.append("没有提到问题关心的关键要点")
+    if not structured:
         problems.append("缺少「背景 → 方案 → 结果」的结构")
 
     return {
@@ -806,9 +989,13 @@ def _interview_eval(prompt: str) -> dict[str, Any]:
         "score": total,
         "goodPoints": good,
         "problems": problems,
-        "suggestion": "补充具体数据与个人取舍，把「我负责」讲成「我做了什么、为什么这么做、结果如何」。",
+        "suggestion": (
+            "补充具体数据与个人取舍，把「我负责」讲成「我做了什么、为什么这么做、结果如何」。"
+            if not non_tech else
+            "用 STAR 结构展开：先说背景与目标，再讲你采取的具体动作，最后给出可量化的结果。"
+        ),
         "contradiction": "",
-        "followUpNeeded": length < 120,
+        "followUpNeeded": length < 150,
     }
 
 
@@ -834,6 +1021,8 @@ def _interview_report(prompt: str) -> dict[str, Any]:
     """汇总报告：简历里写了但候选人**从没在回答里提到**的技能 → 薄弱项。"""
     transcript = _transcript_block(prompt)
     profile = _parse_text_field(prompt, "候选人简历档案") or ""
+    job_title = (_parse_text_field(prompt, "目标岗位") or "").strip()
+    non_tech = is_non_tech(job_title)
 
     round_scores = [float(x) for x in re.findall(r"本轮得分\s*(\d+(?:\.\d+)?)", transcript)]
     overall = round(sum(round_scores) / len(round_scores)) if round_scores else 60
@@ -866,11 +1055,13 @@ def _interview_report(prompt: str) -> dict[str, Any]:
         })
 
     dimensions = [
-        {"name": "技术准确性", "score": overall, "comment": "Mock 模式按关键词命中估算。"},
+        {"name": "岗位专业能力" if non_tech else "技术准确性",
+         "score": overall, "comment": "Mock 模式按要点命中与回答完整度估算。"},
         {"name": "项目具体性", "score": max(30, overall - 8), "comment": "回答普遍偏结论，缺少个人取舍。"},
         {"name": "表达结构", "score": max(30, overall - 3), "comment": "结构尚可，可再强化结论先行。"},
         {"name": "与简历一致性", "score": 88, "comment": "Mock 模式不做真实核对。"},
-        {"name": "岗位匹配度", "score": overall, "comment": "技能栈与岗位基本吻合。"},
+        {"name": "岗位匹配度", "score": overall,
+         "comment": "回答与岗位要求基本相关。" if non_tech else "技能栈与岗位基本吻合。"},
     ]
 
     knowledge_points = [w["skill"] for w in weak_points][:6] or skills[:5]
@@ -910,17 +1101,38 @@ def _parse_json_field(prompt: str, label: str) -> dict[str, Any] | None:
         return {item: 1.0 for item in items} if items else None
 
 
+# 多行字段的结尾哨兵：这些行出现时说明字段内容结束
+_SECTION_STOP = re.compile(
+    r"\n(?:【|评分维度|评分规则|要求：|严格只输出|出题策略|硬性要求|规则：|注意：|必须：|"
+    r"basedOn 填|basedOn 填本题)"
+)
+
+
 def _parse_text_field(prompt: str, label: str) -> str | None:
     """
     取字段值。支持两种写法：
-      【label】\n值...
+      【label】值在同一行  /  【label】\n值在后续多行
       - label：值            （单行）
     两种都找不到返回 None —— 调用方**必须**处理 None，
     否则 re.findall(pattern, None) 会抛 TypeError。
+
+    注意：以前只看「标签所在行之后的新行」，导致 `【期望覆盖的要点】{expects}`
+    这种内容在同一行的字段永远取到空串；Mock 评分因此完全失真。
     """
-    m = re.search(r"【" + re.escape(label) + r"】[^\n]*\n(.*?)(?=\n【|\Z)", prompt, re.S)
+    m = re.search(r"【" + re.escape(label) + r"】[ \t]*([^\n]*)", prompt)
     if m:
-        return m.group(1).strip()
+        inline = m.group(1).strip()
+        if inline:
+            return inline
+        rest = prompt[m.end():]
+        if rest.startswith("\n"):
+            rest = rest[1:]
+        rest = "\n" + rest
+        stop = _SECTION_STOP.search(rest)
+        if stop:
+            rest = rest[:stop.start()]
+        rest = rest.lstrip("\n").strip()
+        return rest or None
 
     m = re.search(r"[-*]?\s*" + re.escape(label) + r"\s*[:：]\s*(.+)", prompt)
     if m:

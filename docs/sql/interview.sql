@@ -229,5 +229,5 @@ SELECT * FROM (
 --     这三个只有用真实模型才会暴露的问题。
 --
 --  新库执行顺序：
---     schema.sql → init_data.sql → interview.sql → interview_prompt_v2.sql
+--     schema.sql → init_data.sql → interview.sql → interview_prompt_v2.sql → interview_prompt_v3.sql
 -- ============================================================================

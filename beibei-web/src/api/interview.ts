@@ -21,6 +21,7 @@ export interface ResumeVO {
   targetPosition: string
   status: number
   errorMsg: string
+  candidateName: string
   skillCount: number
   projectCount: number
   riskCount: number

@@ -56,6 +56,9 @@ public class InterviewService {
 
     private static final int DEFAULT_MAX_TURNS = 10;
 
+    /** 缺省岗位：不再写死 Java，避免非技术岗位被带进技术面试 */
+    private static final String DEFAULT_JOB_TITLE = "通用岗位";
+
     private final ResumeMapper resumeMapper;
     private final InterviewMapper interviewMapper;
     private final InterviewTurnMapper turnMapper;
@@ -166,9 +169,16 @@ public class InterviewService {
 
     private InterviewDto.ResumeVO toResumeVO(Resume r) {
         Map<String, Object> profile = parseMap(r.getProfileJson());
+        String targetPosition = r.getTargetPosition();
+        if (targetPosition == null || targetPosition.isBlank()) {
+            Object fromProfile = profile.get("targetPosition");
+            targetPosition = fromProfile == null ? "" : String.valueOf(fromProfile);
+        }
+        String candidateName = profile.get("name") == null ? "" : String.valueOf(profile.get("name"));
         return new InterviewDto.ResumeVO(
                 r.getId(), r.getFileName(), r.getFileType(), r.getFileSize(), r.getCharCount(),
-                r.getTargetPosition(), r.getStatus(), r.getErrorMsg(),
+                targetPosition, r.getStatus(), r.getErrorMsg(),
+                candidateName,
                 sizeOf(profile.get("skills")), sizeOf(profile.get("projects")), sizeOf(profile.get("risks")),
                 r.getCreatedAt(), r.getUpdatedAt());
     }
@@ -188,7 +198,7 @@ public class InterviewService {
 
         String jobTitle = (req.jobTitle() == null || req.jobTitle().isBlank())
                 ? (resume.getTargetPosition() == null || resume.getTargetPosition().isBlank()
-                   ? "Java 后端开发工程师" : resume.getTargetPosition())
+                   ? DEFAULT_JOB_TITLE : resume.getTargetPosition())
                 : req.jobTitle().trim();
 
         int difficulty = req.difficulty() == null ? Interview.DIFFICULTY_MIDDLE : req.difficulty();

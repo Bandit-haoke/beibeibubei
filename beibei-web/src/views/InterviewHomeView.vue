@@ -96,6 +96,7 @@ async function submitPaste() {
     pasteVisible.value = false
     pasteForm.fileName = ''
     pasteForm.content = ''
+    pasteForm.targetPosition = ''
     ElMessage.success(res.message)
     await loadResumes()
     watchParse(res.resumeId, res.taskId)
@@ -152,7 +153,8 @@ function openStart(row: ResumeVO) {
   }
   startForm.resumeId = row.id
   startForm.resumeName = row.fileName
-  startForm.jobTitle = row.targetPosition || 'Java 后端开发工程师'
+  // 不写死 Java：简历没填意向岗位时留空，由用户按实际岗位填写
+  startForm.jobTitle = row.targetPosition || ''
   startForm.kbId = kbs.value[0]?.id ?? null
   startForm.difficulty = 2
   startForm.maxTurns = 10
@@ -276,7 +278,13 @@ onUnmounted(() => unsubscribe?.())
         <el-empty v-if="!resumes.length && !loading" description="还没有简历，先上传一份吧" />
 
         <el-table v-else :data="resumes" v-loading="loading" stripe class="table">
-          <el-table-column prop="fileName" label="文件名" min-width="220" show-overflow-tooltip />
+          <el-table-column prop="fileName" label="文件名" min-width="200" show-overflow-tooltip />
+          <el-table-column label="姓名" width="100">
+            <template #default="{ row }">
+              <span v-if="row.candidateName">{{ row.candidateName }}</span>
+              <span v-else class="muted">未识别</span>
+            </template>
+          </el-table-column>
           <el-table-column label="类型" width="80">
             <template #default="{ row }">
               <el-tag size="small" effect="plain">{{ row.fileType || '-' }}</el-tag>
@@ -380,7 +388,7 @@ onUnmounted(() => unsubscribe?.())
           <el-input v-model="pasteForm.fileName" placeholder="不填则为「手动录入简历.txt」" />
         </el-form-item>
         <el-form-item label="意向岗位">
-          <el-input v-model="pasteForm.targetPosition" placeholder="如 Java 后端开发工程师" />
+          <el-input v-model="pasteForm.targetPosition" placeholder="如 人力资源 / Java 后端开发工程师" />
         </el-form-item>
         <el-form-item label="简历内容">
           <el-input v-model="pasteForm.content" type="textarea" :rows="14"
@@ -400,7 +408,8 @@ onUnmounted(() => unsubscribe?.())
           <el-input :model-value="startForm.resumeName" disabled />
         </el-form-item>
         <el-form-item label="目标岗位">
-          <el-input v-model="startForm.jobTitle" placeholder="如 Java 后端开发工程师" />
+          <el-input v-model="startForm.jobTitle" placeholder="如 人力资源 / Java 后端开发工程师" />
+          <span class="hint">按这个岗位出题：人力资源等非技术岗不会问编程技术题</span>
         </el-form-item>
         <el-form-item label="难度">
           <el-radio-group v-model="startForm.difficulty">
