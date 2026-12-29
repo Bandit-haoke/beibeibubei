@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from sqlalchemy import text as sql_text
@@ -49,8 +50,18 @@ def run_ingest(payload: dict[str, Any], emit: EmitFn) -> None:
     try:
         # ---------------- 1. 解析 ----------------
         emit("progress", {"progress": 3, "stage": "正在读取文档"})
+
+        def on_parse_progress(done: int, total: int, used_ocr: bool) -> None:
+            # PDF 逐页回报（扫描件 OCR 每页要 1~3 秒，不回报的话界面会像卡死）
+            ratio = done / max(1, total)
+            emit("progress", {
+                "progress": 3 + int(11 * ratio),
+                "stage": f"正在解析第 {done}/{total} 页" + ("（OCR 识别中）" if used_ocr else ""),
+            })
+
         parsed = parse(file_path=file_path, file_type=file_type,
-                       text_content=text_content, file_name=file_name)
+                       text_content=text_content, file_name=file_name,
+                       on_progress=on_parse_progress)
 
         if parsed.is_empty:
             raise ValueError("没能从文档里解析出任何文字。如果是扫描版 PDF 或照片，"
@@ -79,15 +90,20 @@ def run_ingest(payload: dict[str, Any], emit: EmitFn) -> None:
         chunk_ids = _insert_chunks(kb_id, doc_id, chunks)
         logger.info("已写入 %d 条分块记录", len(chunk_ids))
 
-        # ---------------- 5. 抽知识点树 ----------------
-        emit("progress", {"progress": 35, "stage": "正在抽取知识点"})
-        tag_result = tagging_service.extract_tag_tree(kb_id, _kb_name(kb_id), _outline_sample(parsed))
+        # ---------------- 5+6. 抽知识点树 ∥ 向量化 ----------------
+        # 两件事互不依赖：抽知识点是一次 LLM 调用（几秒~十几秒），向量化是本地推理。
+        # 串行做要等两者相加；并行做总耗时只取决于较慢的那一个。
+        emit("progress", {"progress": 35, "stage": "正在抽取知识点并向量化"})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tag_future = pool.submit(
+                _safe_extract_tags, kb_id, _kb_name(kb_id), _outline_sample(parsed)
+            )
+            emit("progress", {"progress": 42, "stage": "正在向量化（首次会加载模型，可能要等十几秒）"})
+            vectors = _embed_all(chunks, emit)
+            tag_result = tag_future.result()
+
         if tag_result.get("skipped"):
             logger.info("知识点抽取被跳过：%s", tag_result.get("reason"))
-
-        # ---------------- 6. 向量化 ----------------
-        emit("progress", {"progress": 42, "stage": "正在向量化（首次会加载模型，可能要等十几秒）"})
-        vectors = _embed_all(chunks, emit)
 
         # ---------------- 7. 分块打标（必须在写 Milvus 之前）----------------
         # ⚠️ 顺序很关键：Milvus 的 tag_ids 是标量字段，**只在 insert 时能写入**。
@@ -144,6 +160,15 @@ def run_ingest(payload: dict[str, Any], emit: EmitFn) -> None:
 #  各步骤实现
 # ---------------------------------------------------------------------------
 
+def _safe_extract_tags(kb_id: int, kb_name: str, sample: str) -> dict[str, Any]:
+    """抽知识点失败不应拖垮整条入库（向量化、检索照样可用）。"""
+    try:
+        return tagging_service.extract_tag_tree(kb_id, kb_name, sample)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("知识点抽取异常（不阻塞入库）：%s", exc)
+        return {"created": 0, "skipped": True, "reason": str(exc)}
+
+
 def _clear_previous(kb_id: int, doc_id: int) -> None:
     """删除该文档已有的分块与向量（重新解析时用）。"""
     try:
@@ -159,34 +184,46 @@ def _clear_previous(kb_id: int, doc_id: int) -> None:
 
 
 def _insert_chunks(kb_id: int, doc_id: int, chunks) -> list[int]:
-    """写 bb_doc_chunk，返回自增主键列表（同时也是 Milvus 的 pk）。"""
-    ids: list[int] = []
+    """
+    写 bb_doc_chunk，返回自增主键列表（同时也是 Milvus 的 pk）。
+
+    用 executemany 一次提交整批参数，避免几百个分块几百次数据库往返。
+    ⚠️ VALUES 里必须全是占位符：混入字面量时 PyMySQL 不会合并成多行 INSERT，
+    而是悄悄退回逐条执行。
+    """
+    if not chunks:
+        return []
+
+    params = [
+        {
+            "doc": doc_id, "kb": kb_id, "idx": chunk.index,
+            "content": chunk.content, "tokens": chunk.token_count,
+            "page": chunk.page_no or 0, "section": (chunk.section_path or "")[:500],
+            "cs": chunk.char_start, "ce": chunk.char_end, "pk": 0,
+        }
+        for chunk in chunks
+    ]
     with get_engine().begin() as conn:
-        for chunk in chunks:
-            result = conn.execute(
-                sql_text(
-                    "INSERT INTO bb_doc_chunk "
-                    "(doc_id, kb_id, chunk_index, content, token_count, page_no, "
-                    " section_path, char_start, char_end, milvus_pk) "
-                    "VALUES (:doc, :kb, :idx, :content, :tokens, :page, "
-                    " :section, :cs, :ce, 0)"
-                ),
-                {
-                    "doc": doc_id, "kb": kb_id, "idx": chunk.index,
-                    "content": chunk.content, "tokens": chunk.token_count,
-                    "page": chunk.page_no or 0, "section": (chunk.section_path or "")[:500],
-                    "cs": chunk.char_start, "ce": chunk.char_end,
-                },
-            )
-            chunk_id = int(result.lastrowid)
-            ids.append(chunk_id)
+        conn.execute(
+            sql_text(
+                "INSERT INTO bb_doc_chunk "
+                "(doc_id, kb_id, chunk_index, content, token_count, page_no, "
+                " section_path, char_start, char_end, milvus_pk) "
+                "VALUES (:doc, :kb, :idx, :content, :tokens, :page, "
+                " :section, :cs, :ce, :pk)"
+            ),
+            params,
+        )
         # milvus_pk 与主键一致，回填一次方便对账
-        if ids:
-            conn.execute(
-                sql_text("UPDATE bb_doc_chunk SET milvus_pk = id WHERE doc_id = :doc"),
-                {"doc": doc_id},
-            )
-    return ids
+        conn.execute(
+            sql_text("UPDATE bb_doc_chunk SET milvus_pk = id WHERE doc_id = :doc"),
+            {"doc": doc_id},
+        )
+        rows = conn.execute(
+            sql_text("SELECT id FROM bb_doc_chunk WHERE doc_id = :doc ORDER BY chunk_index, id"),
+            {"doc": doc_id},
+        ).fetchall()
+    return [int(r[0]) for r in rows]
 
 
 def _embed_all(chunks, emit: EmitFn) -> list[list[float]]:

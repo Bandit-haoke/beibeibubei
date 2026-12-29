@@ -18,12 +18,15 @@ import json
 import logging
 import math
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import text as sql_text
 
+from app.config import get_settings
 from app.core.logging import get_logger
 from app.core.sse import EmitFn
 from app.db.mysql import get_engine
@@ -84,16 +87,47 @@ def run_grade(payload: dict[str, Any], emit: EmitFn) -> None:
 
         emit("progress", {"progress": 5, "stage": f"共 {len(items)} 道题待判"})
 
+        # 每道主观题要调一次 LLM；串行判 30 道要几分钟，并发后约降到 1/N。
+        # 客观题本身不调 LLM，并发没有额外开销。
         results: list[GradeResult] = []
-        for index, item in enumerate(items, start=1):
-            result = _grade_one(item, exam_id, appeal_reason=appeal_reason)
-            results.append(result)
+        total = len(items)
+        workers = max(1, get_settings().llm_concurrency)
+        workers = min(workers, total)
 
-            emit("progress", {
-                "progress": min(95, 5 + int(90 * index / len(items))),
-                "stage": f"已判 {index}/{len(items)}：{item['stem'][:24]}… "
-                         f"得 {result.score}/{result.full_score}",
-            })
+        if workers <= 1:
+            for index, item in enumerate(items, start=1):
+                result = _grade_one(item, exam_id, appeal_reason=appeal_reason)
+                results.append(result)
+                emit("progress", {
+                    "progress": min(95, 5 + int(90 * index / total)),
+                    "stage": f"已判 {index}/{total}：{item['stem'][:24]}… "
+                             f"得 {result.score}/{result.full_score}",
+                })
+        else:
+            lock = threading.Lock()
+            done = {"n": 0}
+
+            def grade_one(item: dict[str, Any]) -> GradeResult:
+                result = _grade_one(item, exam_id, appeal_reason=appeal_reason)
+                with lock:
+                    done["n"] += 1
+                    index = done["n"]
+                emit("progress", {
+                    "progress": min(95, 5 + int(90 * index / total)),
+                    "stage": f"已判 {index}/{total}：{item['stem'][:24]}… "
+                             f"得 {result.score}/{result.full_score}",
+                })
+                return result
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(grade_one, item) for item in items]
+                try:
+                    results = [future.result() for future in futures]
+                except Exception:
+                    # 一题失败整卷就判失败，没开始的题不必再花 Token
+                    for future in futures:
+                        future.cancel()
+                    raise
 
         _persist(exam_id, results, appeal_mode=bool(appeal_item_id))
 
@@ -157,29 +191,43 @@ def _load_answer_items(exam_id: int, only_item_id: Any = None) -> list[dict[str,
                 "sourceChunkIds": _parse_json(row[9]) or [],
                 "sourceChunks": [],
             }
-            item["sourceChunks"] = _load_chunks(conn, item["sourceChunkIds"])
             items.append(item)
+
+        # 一次 IN 查询取回所有题目的原文依据，避免每道题查一次库（N+1）
+        all_ids: list[int] = []
+        for item in items:
+            for cid in item["sourceChunkIds"]:
+                if str(cid).isdigit() and int(cid) not in all_ids:
+                    all_ids.append(int(cid))
+        chunk_map = _load_chunks_batch(conn, all_ids)
+        for item in items:
+            ids = [int(c) for c in item["sourceChunkIds"] if str(c).isdigit()][:6]
+            item["sourceChunks"] = [chunk_map[c] for c in ids if c in chunk_map]
     return items
 
 
-def _load_chunks(conn, chunk_ids: list[Any]) -> list[dict[str, Any]]:
-    ids = [int(c) for c in chunk_ids if str(c).isdigit()][:6]
-    if not ids:
-        return []
-    placeholders = ",".join(f":c{i}" for i in range(len(ids)))
-    params = {f"c{i}": v for i, v in enumerate(ids)}
-    rows = conn.execute(
-        sql_text(
-            f"SELECT id, content, page_no, section_path FROM bb_doc_chunk "
-            f"WHERE id IN ({placeholders})"
-        ),
-        params,
-    ).fetchall()
-    return [
-        {"chunkId": int(r[0]), "content": (r[1] or "")[:2500],
-         "pageNo": int(r[2] or 0), "sectionPath": r[3] or ""}
-        for r in rows
-    ]
+def _load_chunks_batch(conn, chunk_ids: list[int]) -> dict[int, dict[str, Any]]:
+    if not chunk_ids:
+        return {}
+    out: dict[int, dict[str, Any]] = {}
+    batch = 500
+    for start in range(0, len(chunk_ids), batch):
+        piece = chunk_ids[start:start + batch]
+        placeholders = ",".join(f":c{i}" for i in range(len(piece)))
+        params = {f"c{i}": v for i, v in enumerate(piece)}
+        rows = conn.execute(
+            sql_text(
+                f"SELECT id, content, page_no, section_path FROM bb_doc_chunk "
+                f"WHERE id IN ({placeholders})"
+            ),
+            params,
+        ).fetchall()
+        for r in rows:
+            out[int(r[0])] = {
+                "chunkId": int(r[0]), "content": (r[1] or "")[:2500],
+                "pageNo": int(r[2] or 0), "sectionPath": r[3] or "",
+            }
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -355,39 +403,41 @@ def _grade_by_ai(item: dict[str, Any], exam_id: int, full: float, user: str,
 # ---------------------------------------------------------------------------
 
 def _persist(exam_id: int, results: list[GradeResult], *, appeal_mode: bool) -> None:
+    payloads = [
+        {
+            "score": r.score,
+            "hit": json.dumps(r.hit_points, ensure_ascii=False),
+            "miss": json.dumps(r.miss_points, ensure_ascii=False),
+            "wrong": json.dumps(r.wrong_points, ensure_ascii=False),
+            "cites": json.dumps(r.citations, ensure_ascii=False),
+            "feedback": r.feedback,
+            "method": r.method,
+            "id": r.answer_item_id,
+        }
+        for r in results
+    ]
     with get_engine().begin() as conn:
-        for r in results:
-            payload = {
-                "score": r.score,
-                "hit": json.dumps(r.hit_points, ensure_ascii=False),
-                "miss": json.dumps(r.miss_points, ensure_ascii=False),
-                "wrong": json.dumps(r.wrong_points, ensure_ascii=False),
-                "cites": json.dumps(r.citations, ensure_ascii=False),
-                "feedback": r.feedback,
-                "method": r.method,
-                "id": r.answer_item_id,
-            }
-            if appeal_mode:
-                conn.execute(
-                    sql_text(
-                        "UPDATE bb_answer_item SET score = :score, hit_points = :hit, "
-                        "miss_points = :miss, wrong_points = :wrong, citations = :cites, "
-                        "ai_feedback = :feedback, grade_method = :method, "
-                        "appeal_status = 2, appeal_score = :score, appeal_result = :cites "
-                        "WHERE id = :id"
-                    ),
-                    payload,
-                )
-            else:
-                conn.execute(
-                    sql_text(
-                        "UPDATE bb_answer_item SET score = :score, hit_points = :hit, "
-                        "miss_points = :miss, wrong_points = :wrong, citations = :cites, "
-                        "ai_feedback = :feedback, grade_method = :method "
-                        "WHERE id = :id"
-                    ),
-                    payload,
-                )
+        if appeal_mode:
+            conn.execute(
+                sql_text(
+                    "UPDATE bb_answer_item SET score = :score, hit_points = :hit, "
+                    "miss_points = :miss, wrong_points = :wrong, citations = :cites, "
+                    "ai_feedback = :feedback, grade_method = :method, "
+                    "appeal_status = 2, appeal_score = :score, appeal_result = :cites "
+                    "WHERE id = :id"
+                ),
+                payloads,
+            )
+        else:
+            conn.execute(
+                sql_text(
+                    "UPDATE bb_answer_item SET score = :score, hit_points = :hit, "
+                    "miss_points = :miss, wrong_points = :wrong, citations = :cites, "
+                    "ai_feedback = :feedback, grade_method = :method "
+                    "WHERE id = :id"
+                ),
+                payloads,
+            )
 
         if appeal_mode:
             item_id = results[0].answer_item_id
@@ -413,21 +463,23 @@ def _persist(exam_id: int, results: list[GradeResult], *, appeal_mode: bool) -> 
         )
 
         # 更新题目统计（用于难度校准）
-        for r in results:
-            conn.execute(
-                sql_text(
-                    "UPDATE bb_question SET "
-                    "  use_count = use_count + 1, "
-                    "  correct_count = correct_count + :correct, "
-                    "  avg_score_rate = ("
-                    "    SELECT COALESCE(AVG(ai.score / NULLIF(ai.full_score, 0)), 0) "
-                    "    FROM bb_answer_item ai WHERE ai.question_id = :qid"
-                    "  ) "
-                    "WHERE id = :qid"
-                ),
+        conn.execute(
+            sql_text(
+                "UPDATE bb_question SET "
+                "  use_count = use_count + 1, "
+                "  correct_count = correct_count + :correct, "
+                "  avg_score_rate = ("
+                "    SELECT COALESCE(AVG(ai.score / NULLIF(ai.full_score, 0)), 0) "
+                "    FROM bb_answer_item ai WHERE ai.question_id = :qid"
+                "  ) "
+                "WHERE id = :qid"
+            ),
+            [
                 {"qid": r.question_id,
-                 "correct": 1 if r.full_score and r.score >= r.full_score * 0.999 else 0},
-            )
+                 "correct": 1 if r.full_score and r.score >= r.full_score * 0.999 else 0}
+                for r in results
+            ],
+        )
 
         _update_mistakes(conn, exam_id, results)
 
@@ -506,7 +558,7 @@ def _update_mistakes(conn, exam_id: int, results: list[GradeResult]) -> None:
                     sql_text(
                         "UPDATE bb_mistake SET wrong_count = wrong_count + 1, repetitions = 0, "
                         "right_streak = 0, interval_days = 1, "
-                        "ease_factor = MAX(1.3, ease_factor - 0.2), "
+                        "ease_factor = GREATEST(1.3, ease_factor - 0.2), "
                         "last_wrong_at = NOW(), next_review_at = :next, mastered = 0 "
                         "WHERE id = :id"
                     ),

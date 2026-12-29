@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from typing import Any
 
 from app.config import get_settings
@@ -24,6 +26,12 @@ logger = get_logger(__name__)
 
 # 每一路召回的候选数，最终融合后取 top_k
 RECALL_LIMIT = 30
+
+# _has_sparse 的结果缓存：每次写入/检索都 describe_collection 一次太浪费。
+# 用短 TTL 而不是永久缓存，集合 schema 被外部变更时最多 30 秒后自动刷新。
+_SPARSE_CACHE_TTL = 30.0
+_sparse_cache: dict[str, tuple[float, bool]] = {}
+_sparse_cache_lock = threading.Lock()
 
 
 class VectorStore:
@@ -259,14 +267,24 @@ class VectorStore:
 
     def _has_sparse(self) -> bool:
         settings = get_settings()
+        name = settings.chunk_collection
+        now = time.time()
+        with _sparse_cache_lock:
+            cached = _sparse_cache.get(name)
+            if cached and now - cached[0] < _SPARSE_CACHE_TTL:
+                return cached[1]
         try:
             client = milvus_db.get_client()
-            if not client.has_collection(settings.chunk_collection):
-                return False
-            desc = client.describe_collection(collection_name=settings.chunk_collection)
-            return any(f.get("name") == "sparse" for f in desc.get("fields", []))
+            if not client.has_collection(name):
+                result = False
+            else:
+                desc = client.describe_collection(collection_name=name)
+                result = any(f.get("name") == "sparse" for f in desc.get("fields", []))
         except Exception:  # noqa: BLE001
             return False
+        with _sparse_cache_lock:
+            _sparse_cache[name] = (now, result)
+        return result
 
     # ---------------- 统计 ----------------
 

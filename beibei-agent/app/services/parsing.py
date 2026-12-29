@@ -67,11 +67,15 @@ def parse(
     text_content: str | None = None,
     file_name: str = "",
     ocr_enabled: bool = True,
+    on_progress=None,
 ) -> ParsedDocument:
     """
     解析文档。
 
     优先使用 text_content（手动粘贴场景）；否则按 file_type/file_path 分派。
+
+    on_progress(done, total, used_ocr) 可选回调：PDF 逐页上报，
+    避免大文档（尤其扫描件 OCR）解析期间界面长时间停在 3% 没有反馈。
     """
     if text_content is not None and text_content.strip():
         blocks = _blocks_from_plain_text(text_content, section_from_markdown=True)
@@ -88,7 +92,7 @@ def parse(
     logger.info("解析文档 %s (类型=%s, 大小=%.1f KB)", path.name, ext, path.stat().st_size / 1024)
 
     if ext == "pdf":
-        return _parse_pdf(path, ocr_enabled=ocr_enabled)
+        return _parse_pdf(path, ocr_enabled=ocr_enabled, on_progress=on_progress)
     if ext in ("docx", "doc"):
         return _parse_docx(path)
     if ext == "pptx":
@@ -107,7 +111,7 @@ def parse(
 #  PDF
 # ---------------------------------------------------------------------------
 
-def _parse_pdf(path: Path, *, ocr_enabled: bool) -> ParsedDocument:
+def _parse_pdf(path: Path, *, ocr_enabled: bool, on_progress=None) -> ParsedDocument:
     import pymupdf  # PyMuPDF 1.24+ 的包名
 
     doc = pymupdf.open(str(path))
@@ -115,32 +119,39 @@ def _parse_pdf(path: Path, *, ocr_enabled: bool) -> ParsedDocument:
     used_ocr = False
 
     toc_sections = _pdf_toc_to_page_sections(doc)
+    total_pages = doc.page_count
 
     blocks: list[Block] = []
-    for page_index in range(doc.page_count):
-        page = doc[page_index]
-        page_no = page_index + 1
-        section = toc_sections.get(page_no, "")
+    try:
+        for page_index in range(total_pages):
+            page = doc[page_index]
+            page_no = page_index + 1
+            section = toc_sections.get(page_no, "")
 
-        page_text = page.get_text("text") or ""
-        if len(page_text.strip()) < 20 and ocr_enabled:
-            # 抽不出文字层 → 扫描页，走 OCR
-            try:
-                ocr_text = _ocr_page_image(page)
-                if ocr_text.strip():
-                    blocks.append(Block(text=ocr_text.strip(), page_no=page_no, section_path=section))
-                    used_ocr = True
-                    continue
-            except Exception as exc:  # noqa: BLE001
-                warnings.append(f"第 {page_no} 页 OCR 失败：{exc}")
-                logger.warning("第 %d 页 OCR 失败：%s", page_no, exc)
+            page_text = page.get_text("text") or ""
+            if len(page_text.strip()) < 20 and ocr_enabled:
+                # 抽不出文字层 → 扫描页，走 OCR
+                try:
+                    ocr_text = _ocr_page_image(page)
+                    if ocr_text.strip():
+                        blocks.append(Block(text=ocr_text.strip(), page_no=page_no, section_path=section))
+                        used_ocr = True
+                        if on_progress:
+                            on_progress(page_no, total_pages, True)
+                        continue
+                except Exception as exc:  # noqa: BLE001
+                    warnings.append(f"第 {page_no} 页 OCR 失败：{exc}")
+                    logger.warning("第 %d 页 OCR 失败：%s", page_no, exc)
 
-        for para in _split_paragraphs(page_text):
-            blocks.append(Block(text=para, page_no=page_no, section_path=section))
+            for para in _split_paragraphs(page_text):
+                blocks.append(Block(text=para, page_no=page_no, section_path=section))
 
-    page_count = doc.page_count
-    doc.close()
-    return _finalize(blocks, page_count=page_count, used_ocr=used_ocr, warnings=warnings)
+            if on_progress:
+                on_progress(page_no, total_pages, used_ocr)
+    finally:
+        doc.close()
+
+    return _finalize(blocks, page_count=total_pages, used_ocr=used_ocr, warnings=warnings)
 
 
 def _pdf_toc_to_page_sections(doc) -> dict[int, str]:
@@ -181,12 +192,20 @@ def _pdf_toc_to_page_sections(doc) -> dict[int, str]:
 
 
 def _ocr_page_image(page) -> str:
-    """把 PDF 页面渲染成图片再 OCR。"""
+    """
+    把 PDF 页面渲染成图片再 OCR。
+
+    直接用 pixmap 的原始像素构造数组，省掉 PNG 编码 + PIL 解码：
+    2 倍缩放的 A4 页 PNG 编解码每页要多花几十到上百毫秒，扫描件几十页就很可观。
+    """
+    import numpy as np
     import pymupdf
 
-    pix = page.get_pixmap(matrix=pymupdf.Matrix(2.0, 2.0))  # 2 倍缩放，OCR 更准
-    png_bytes = pix.tobytes("png")
-    return _run_ocr_bytes(png_bytes)
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(2.0, 2.0), alpha=False)  # 2 倍缩放，OCR 更准
+    array = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    if pix.n == 1:
+        array = np.repeat(array, 3, axis=2)
+    return _run_ocr_array(array.copy())
 
 
 # ---------------------------------------------------------------------------
@@ -374,9 +393,10 @@ def _get_ocr():
     from paddleocr import PaddleOCR  # 延迟导入，未装时给出明确报错
 
     logger.info("正在加载 PaddleOCR 模型（lang=%s, gpu=%s）...", settings.ocr_lang, settings.ocr_use_gpu)
+    device = "gpu" if settings.ocr_use_gpu else "cpu"
     try:
         # PaddleOCR 3.x
-        _ocr_instance = PaddleOCR(
+        kwargs = dict(
             lang=settings.ocr_lang,
             use_doc_orientation_classify=False,
             use_doc_unwarping=False,
@@ -388,11 +408,32 @@ def _get_ocr():
             # 关掉后精度不受影响，速度略降但完全可接受（一页 A4 约 1~3 秒）
             enable_mkldnn=False,
         )
+        try:
+            # PaddleOCR 3.x 用 device 指定设备（"gpu" / "cpu"）；
+            # 旧版 3.x 不认识该参数会抛 TypeError，再按原样创建。
+            _ocr_instance = PaddleOCR(**kwargs, device=device)
+        except TypeError:
+            _ocr_instance = PaddleOCR(**kwargs)
     except TypeError:
         # PaddleOCR 2.x 的参数名不同
         _ocr_instance = PaddleOCR(use_angle_cls=True, lang=settings.ocr_lang,
                                   use_gpu=settings.ocr_use_gpu, show_log=False)
-    logger.info("PaddleOCR 模型加载完成")
+    except Exception as exc:  # noqa: BLE001
+        if settings.ocr_use_gpu:
+            # GPU 版 paddlepaddle 没装 / 驱动不可用时退回 CPU，而不是直接失败
+            logger.warning("OCR 以 GPU 加载失败（%s），回退 CPU", exc)
+            device = "cpu"
+            _ocr_instance = PaddleOCR(
+                lang=settings.ocr_lang,
+                use_doc_orientation_classify=False,
+                use_doc_unwarping=False,
+                use_textline_orientation=False,
+                enable_mkldnn=False,
+                device="cpu",
+            )
+        else:
+            raise
+    logger.info("PaddleOCR 模型加载完成（device=%s）", device)
     return _ocr_instance
 
 
@@ -402,9 +443,12 @@ def _run_ocr_bytes(image_bytes: bytes) -> str:
     import numpy as np
     from PIL import Image
 
-    ocr = _get_ocr()
     image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    array = np.array(image)
+    return _run_ocr_array(np.array(image))
+
+
+def _run_ocr_array(array) -> str:
+    ocr = _get_ocr()
 
     lines: list[str] = []
 

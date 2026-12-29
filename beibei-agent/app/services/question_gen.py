@@ -19,12 +19,15 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
 from sqlalchemy import text as sql_text
 
+from app.config import get_settings
 from app.core.logging import get_logger
 from app.core.sse import EmitFn
 from app.db.mysql import get_engine
@@ -120,7 +123,7 @@ def run_generate(payload: dict[str, Any], emit: EmitFn) -> None:
     try:
         # ---------------- 1. 选材料 ----------------
         emit("progress", {"progress": 3, "stage": "正在挑选命题材料"})
-        materials = _select_materials(kb_id, tag_ids, include_children)
+        materials = _select_materials(kb_id, tag_ids, include_children, emit)
         if not materials:
             raise ValueError("该知识库还没有可用的分块。请先上传资料并等待解析完成。")
 
@@ -182,7 +185,9 @@ def run_generate(payload: dict[str, Any], emit: EmitFn) -> None:
 #  1. 选材料
 # ---------------------------------------------------------------------------
 
-def _select_materials(kb_id: int, tag_ids: list[int], include_children: bool) -> list[Material]:
+def _select_materials(
+    kb_id: int, tag_ids: list[int], include_children: bool, emit: EmitFn
+) -> list[Material]:
     """按知识点取分块；没指定知识点就均匀取样整个知识库。"""
     effective_tags = list(tag_ids)
     if effective_tags and include_children:
@@ -326,7 +331,7 @@ def _generate_in_batches(
 ) -> list[dict[str, Any]]:
     from app.services.mock_llm import _expand_ratio
 
-    batch_size = int(_get_setting("gen.batch_size", "5") or 5)
+    batch_size = max(1, int(_get_setting("gen.batch_size", "5") or 5))
     kb_name = _kb_name(kb_id)
     tag_names = _tag_names(kb_id, sorted({t for m in materials for t in m.tag_ids}))
 
@@ -334,23 +339,15 @@ def _generate_in_batches(
     types = _expand_ratio(type_ratio, count)
     diffs = _expand_ratio(diff_ratio, count)
 
-    results: list[dict[str, Any]] = []
-    produced = 0
-    round_index = 0
-    max_rounds = (count // max(1, batch_size)) + 3
+    workers = max(1, get_settings().llm_concurrency)
 
-    while produced < count and round_index < max_rounds:
-        round_index += 1
-        need = min(batch_size, count - produced)
-
+    def build_prompt(round_index: int, need: int, offset_base: int) -> str:
         # 每轮换一批材料，避免反复用同样的原文
         offset = ((round_index - 1) * batch_size) % max(1, len(materials))
         picked = (materials + materials)[offset:offset + max(3, min(len(materials), need + 1))]
-
-        type_slice = types[produced:produced + need] or ["SHORT"]
-        diff_slice = diffs[produced:produced + need] or ["MEDIUM"]
-
-        prompt = prompt_service.render(
+        type_slice = types[offset_base:offset_base + need] or ["SHORT"]
+        diff_slice = diffs[offset_base:offset_base + need] or ["MEDIUM"]
+        return prompt_service.render(
             "QUESTION_GEN",
             kb_name=kb_name,
             context="\n\n".join(m.render() for m in picked),
@@ -360,30 +357,87 @@ def _generate_in_batches(
             difficulty_ratio=json.dumps(diff_slice, ensure_ascii=False),
         )
 
-        try:
-            data, result = llm_client.chat_json(
-                [{"role": "user", "content": prompt}],
-                task_type="QUESTION_GEN",
-                biz_type="PAPER",
-                biz_id=0,
-                temperature=0.7,
-                max_tokens=8192,
-            )
-        except LlmError:
-            if results:
-                logger.warning("第 %d 批出题失败，用已有结果收尾", round_index)
-                break
-            raise
+    def call_round(round_index: int, need: int, offset_base: int) -> tuple[list[dict[str, Any]], int]:
+        prompt = build_prompt(round_index, need, offset_base)
+        data, result = llm_client.chat_json(
+            [{"role": "user", "content": prompt}],
+            task_type="QUESTION_GEN",
+            biz_type="PAPER",
+            biz_id=0,
+            temperature=0.7,
+            max_tokens=8192,
+        )
+        batch = [q for q in (data.get("questions") or []) if isinstance(q, dict)]
+        return batch, int(result.latency_ms)
 
-        batch = data.get("questions") or []
-        for q in batch:
-            if isinstance(q, dict):
-                results.append(q)
+    total_rounds = max(1, (count + batch_size - 1) // batch_size)
+    plan = []
+    for round_index in range(1, total_rounds + 1):
+        offset_base = (round_index - 1) * batch_size
+        need = min(batch_size, count - offset_base)
+        plan.append((round_index, need, offset_base))
+
+    # 各轮互不依赖，并发执行：原来 30 道题串行 6 轮要等 6 次 LLM 往返，
+    # 并发后总耗时约等于最慢的一轮。
+    round_outputs: dict[int, tuple[list[dict[str, Any]], int]] = {}
+    errors: list[Exception] = []
+
+    if workers <= 1 or len(plan) == 1:
+        for round_index, need, offset_base in plan:
+            try:
+                round_outputs[round_index] = call_round(round_index, need, offset_base)
+            except LlmError as exc:
+                errors.append(exc)
+    else:
+        def run_one(entry):
+            round_index, need, offset_base = entry
+            try:
+                return round_index, call_round(round_index, need, offset_base), None
+            except Exception as exc:  # noqa: BLE001
+                return round_index, None, exc
+
+        with ThreadPoolExecutor(max_workers=min(workers, len(plan))) as pool:
+            for round_index, output, exc in pool.map(run_one, plan):
+                if exc is not None:
+                    errors.append(exc)
+                elif output is not None:
+                    round_outputs[round_index] = output
+
+    if not round_outputs:
+        if errors:
+            raise errors[0]
+        return []
+
+    results: list[dict[str, Any]] = []
+    produced = 0
+    for round_index in sorted(round_outputs):
+        batch, latency_ms = round_outputs[round_index]
+        results.extend(batch)
         produced = len(results)
-
         emit("progress", {
             "progress": min(58, 12 + int(46 * produced / max(1, count))),
-            "stage": f"已生成 {produced}/{count} 道题（LLM 用时 {result.latency_ms} ms）",
+            "stage": f"已生成 {produced}/{count} 道题（LLM 用时 {latency_ms} ms）",
+        })
+
+    if errors:
+        logger.warning("有 %d 批出题失败，用已有结果收尾：%s", len(errors), errors[0])
+
+    # LLM 偶尔少给题：再补几轮直到够数（最多补 3 轮）
+    supplement = 0
+    while len(results) < count and supplement < 3:
+        supplement += 1
+        round_index = total_rounds + supplement
+        need = min(batch_size, count - len(results))
+        offset_base = len(results)
+        try:
+            batch, latency_ms = call_round(round_index, need, offset_base)
+        except LlmError:
+            logger.warning("补题第 %d 轮失败，用已有结果收尾", supplement)
+            break
+        results.extend(batch)
+        emit("progress", {
+            "progress": min(58, 12 + int(46 * len(results) / max(1, count))),
+            "stage": f"已生成 {len(results)}/{count} 道题（LLM 用时 {latency_ms} ms）",
         })
 
     return results[:count] if len(results) > count else results
@@ -466,9 +520,17 @@ def _self_check(
 ) -> list[GeneratedQuestion]:
     threshold = float(_get_setting("gen.self_check_threshold", "0.75") or 0.75)
     by_id = {m.chunk_id: m for m in materials}
-    kept: list[GeneratedQuestion] = []
+    total = len(questions)
 
-    for index, question in enumerate(questions):
+    # 每道题一次 LLM 调用：串行 30 道题要一两分钟，并发后约降到 1/N。
+    workers = max(1, get_settings().llm_concurrency)
+    workers = min(workers, total)
+
+    lock = threading.Lock()
+    done = {"n": 0, "kept": 0}
+    verdicts: list[tuple[bool, float, str]] = [(True, 0.0, "")] * total
+
+    def check_one(index: int, question: GeneratedQuestion) -> None:
         context = "\n\n".join(
             by_id[cid].render() for cid in question.source_chunk_ids if cid in by_id
         )
@@ -494,18 +556,35 @@ def _self_check(
             logger.debug("自检调用失败，默认放行：%s", exc)
             passed, score, reason = True, 0.8, "自检未执行"
 
+        verdicts[index] = (passed, score, reason)
+
+        with lock:
+            done["n"] += 1
+            n = done["n"]
+            if passed and score >= threshold:
+                done["kept"] += 1
+            kept_now = done["kept"]
+
+        emit("progress", {
+            "progress": min(78, 62 + int(16 * n / max(1, total))),
+            "stage": f"自检 {n}/{total}，通过 {kept_now} 道",
+        })
+
+    if workers <= 1:
+        for index, question in enumerate(questions):
+            check_one(index, question)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(lambda pair: check_one(*pair), enumerate(questions)))
+
+    kept: list[GeneratedQuestion] = []
+    for question, (passed, score, reason) in zip(questions, verdicts):
         question.quality_score = score
         question.self_check_msg = reason
-
         if passed and score >= threshold:
             kept.append(question)
         else:
             logger.info("自检不通过，丢弃：%s（%.2f，%s）", question.stem[:40], score, reason)
-
-        emit("progress", {
-            "progress": min(78, 62 + int(16 * (index + 1) / max(1, len(questions)))),
-            "stage": f"自检 {index + 1}/{len(questions)}，通过 {len(kept)} 道",
-        })
 
     return kept
 
@@ -550,17 +629,37 @@ def _dedup(kb_id: int, questions: list[GeneratedQuestion]) -> list[GeneratedQues
         accepted: list[GeneratedQuestion] = []
         accepted_vectors: list[list[float]] = []
 
+        # 用 numpy 批量算余弦相似度，避免「候选 × 已有题 × 1024 维」的纯 Python 循环
+        try:
+            import numpy as np
+        except Exception:  # noqa: BLE001
+            np = None
+
+        existing_matrix = None
+        if np is not None and existing_vectors:
+            existing_matrix = np.asarray(existing_vectors, dtype=np.float32)
+
         for question, vector in zip(candidates, new_vectors):
             best = 0.0
-            for other in existing_vectors:
-                best = max(best, _dot(vector, other))
-                if best >= DEDUP_THRESHOLD:
-                    break
-            if best < DEDUP_THRESHOLD:
-                for other in accepted_vectors:
+            if np is not None:
+                v = np.asarray(vector, dtype=np.float32)
+                if existing_matrix is not None and existing_matrix.size:
+                    n = min(existing_matrix.shape[1], v.shape[0])
+                    best = float((existing_matrix[:, :n] @ v[:n]).max())
+                if best < DEDUP_THRESHOLD and accepted_vectors:
+                    acc = np.asarray(accepted_vectors, dtype=np.float32)
+                    n = min(acc.shape[1], v.shape[0])
+                    best = max(best, float((acc[:, :n] @ v[:n]).max()))
+            else:
+                for other in existing_vectors:
                     best = max(best, _dot(vector, other))
                     if best >= DEDUP_THRESHOLD:
                         break
+                if best < DEDUP_THRESHOLD:
+                    for other in accepted_vectors:
+                        best = max(best, _dot(vector, other))
+                        if best >= DEDUP_THRESHOLD:
+                            break
 
             if best >= DEDUP_THRESHOLD:
                 logger.info("查重（向量 %.3f）：丢弃 %s", best, question.stem[:40])
@@ -602,6 +701,10 @@ def _save(
     ancestors = _ancestor_map(kb_id)
 
     saved = 0
+    option_rows: list[dict[str, Any]] = []
+    tag_rows: list[dict[str, Any]] = []
+    paper_rows: list[dict[str, Any]] = []
+    doc_cache: dict[int, int] = {}
     with get_engine().begin() as conn:
         for order, question in enumerate(questions):
             merged_tags: list[int] = []
@@ -627,7 +730,12 @@ def _save(
             merged_tags = merged_tags[:12]
             question.tag_ids = merged_tags
 
-            doc_id = _doc_of_chunk(conn, question.source_chunk_ids)
+            cache_key = question.source_chunk_ids[0] if question.source_chunk_ids else 0
+            if cache_key in doc_cache:
+                doc_id = doc_cache[cache_key]
+            else:
+                doc_id = _doc_of_chunk(conn, question.source_chunk_ids)
+                doc_cache[cache_key] = doc_id
             result = conn.execute(
                 sql_text(
                     "INSERT INTO bb_question "
@@ -657,40 +765,49 @@ def _save(
             question_id = int(result.lastrowid)
             saved += 1
 
-            # 选项
+            # 选项（先收集，循环结束后整批 executemany 写入）
             correct_keys = set(re.findall(r"[A-Z]", question.answer.upper()))
             for opt_order, option in enumerate(question.options):
-                conn.execute(
-                    sql_text(
-                        "INSERT INTO bb_question_option "
-                        "(question_id, option_key, content, is_correct, sort_order) "
-                        "VALUES (:q, :k, :c, :ok, :o)"
-                    ),
-                    {
-                        "q": question_id, "k": option["key"], "c": option["content"],
-                        "ok": 1 if option["key"] in correct_keys else 0, "o": opt_order,
-                    },
-                )
+                option_rows.append({
+                    "q": question_id, "k": option["key"], "c": option["content"],
+                    "ok": 1 if option["key"] in correct_keys else 0, "o": opt_order,
+                })
 
             # 知识点关联
             for tag_id in question.tag_ids:
-                conn.execute(
-                    sql_text(
-                        "INSERT IGNORE INTO bb_question_tag (question_id, tag_id, kb_id) "
-                        "VALUES (:q, :t, :kb)"
-                    ),
-                    {"q": question_id, "t": tag_id, "kb": kb_id},
-                )
+                tag_rows.append({"q": question_id, "t": tag_id, "kb": kb_id})
 
             # 加入题卷
             if paper_id:
-                conn.execute(
-                    sql_text(
-                        "INSERT IGNORE INTO bb_paper_item (paper_id, question_id, sort_order, score) "
-                        "VALUES (:p, :q, :o, :s)"
-                    ),
-                    {"p": paper_id, "q": question_id, "o": order, "s": question.full_score},
-                )
+                paper_rows.append({
+                    "p": paper_id, "q": question_id, "o": order, "s": question.full_score,
+                })
+
+        if option_rows:
+            conn.execute(
+                sql_text(
+                    "INSERT INTO bb_question_option "
+                    "(question_id, option_key, content, is_correct, sort_order) "
+                    "VALUES (:q, :k, :c, :ok, :o)"
+                ),
+                option_rows,
+            )
+        if tag_rows:
+            conn.execute(
+                sql_text(
+                    "INSERT IGNORE INTO bb_question_tag (question_id, tag_id, kb_id) "
+                    "VALUES (:q, :t, :kb)"
+                ),
+                tag_rows,
+            )
+        if paper_rows:
+            conn.execute(
+                sql_text(
+                    "INSERT IGNORE INTO bb_paper_item (paper_id, question_id, sort_order, score) "
+                    "VALUES (:p, :q, :o, :s)"
+                ),
+                paper_rows,
+            )
 
         # 刷新题卷统计
         if paper_id:

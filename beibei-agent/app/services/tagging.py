@@ -18,10 +18,13 @@
 from __future__ import annotations
 
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from sqlalchemy import text as sql_text
 
+from app.config import get_settings
 from app.core.logging import get_logger
 from app.db.mysql import get_engine
 from app.services.embedding import embedding_service
@@ -205,19 +208,36 @@ class TaggingService:
             return self._tag_by_llm(kb_id, tags, chunks, emit_progress)
 
         # 2) 向量相似度取 top-k
+        # 用 numpy 矩阵乘法算整批余弦相似度：纯 Python 双重循环在
+        # 「几百块 × 几十个知识点 × 1024 维」时是千万级运算，会卡住入库。
         result: dict[int, list[int]] = {}
         low_confidence: list[dict[str, Any]] = []
+
+        tag_matrix = None
+        try:
+            import numpy as np
+            tag_matrix = np.asarray(tag_vectors, dtype=np.float32)
+        except Exception:  # noqa: BLE001
+            tag_matrix = None
 
         for chunk in chunks:
             vector = chunk.get("vector") or []
             if not vector:
                 continue
-            scored = [
-                (self._dot(vector, tag_vectors[i]), tags[i]["id"])
-                for i in range(len(tags))
-            ]
-            scored.sort(reverse=True)
-            top = scored[:MAX_TAGS_PER_CHUNK]
+
+            if tag_matrix is not None and tag_matrix.ndim == 2:
+                n = min(len(vector), tag_matrix.shape[1])
+                scores = tag_matrix[:, :n] @ np.asarray(vector[:n], dtype=np.float32)
+                order = scores.argsort()[::-1][:MAX_TAGS_PER_CHUNK]
+                top = [(float(scores[i]), tags[int(i)]["id"]) for i in order]
+            else:
+                scored = [
+                    (self._dot(vector, tag_vectors[i]), tags[i]["id"])
+                    for i in range(len(tags))
+                ]
+                scored.sort(reverse=True)
+                top = scored[:MAX_TAGS_PER_CHUNK]
+
             picked = [tag_id for score, tag_id in top if score >= 0.30]
             result[chunk["chunkId"]] = picked
 
@@ -248,8 +268,18 @@ class TaggingService:
 
         out: dict[int, list[int]] = {}
         total = len(chunks)
+        if total == 0:
+            return out
 
-        for index, chunk in enumerate(chunks):
+        # 每块一次 LLM 调用，串行会非常慢；并发数可配（默认 4）。
+        # httpx.Client 支持多线程并发请求；进度用计数回调，线程安全。
+        workers = max(1, get_settings().tag_llm_concurrency)
+        workers = min(workers, total)
+
+        lock = threading.Lock()
+        progress = {"done": 0}
+
+        def tag_one(chunk: dict[str, Any]) -> None:
             prompt = prompt_service.render(
                 "CHUNK_TAG",
                 candidate_tags=candidate_text,
@@ -265,13 +295,24 @@ class TaggingService:
                     max_tokens=512,
                 )
                 picked = [int(t) for t in (data.get("tagIds") or []) if int(t) in valid_ids]
-                out[chunk["chunkId"]] = picked[:MAX_TAGS_PER_CHUNK]
+                with lock:
+                    out[chunk["chunkId"]] = picked[:MAX_TAGS_PER_CHUNK]
             except Exception as exc:  # noqa: BLE001
                 logger.warning("LLM 打标失败（chunk=%s）：%s", chunk.get("chunkId"), exc)
-                continue
+            finally:
+                if emit_progress:
+                    with lock:
+                        progress["done"] += 1
+                        done = progress["done"]
+                    if done % 5 == 0 or done == total:
+                        emit_progress(done, total)
 
-            if emit_progress and (index % 5 == 0 or index == total - 1):
-                emit_progress(index + 1, total)
+        if workers == 1:
+            for chunk in chunks:
+                tag_one(chunk)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                list(pool.map(tag_one, chunks))
 
         return out
 
@@ -296,14 +337,13 @@ class TaggingService:
             return 0
 
         with get_engine().begin() as conn:
-            for chunk_id, tag_id, kb in rows:
-                conn.execute(
-                    sql_text(
-                        "INSERT IGNORE INTO bb_chunk_tag (chunk_id, tag_id, kb_id, confidence) "
-                        "VALUES (:c, :t, :k, 1.0)"
-                    ),
-                    {"c": chunk_id, "t": tag_id, "k": kb},
-                )
+            conn.execute(
+                sql_text(
+                    "INSERT IGNORE INTO bb_chunk_tag (chunk_id, tag_id, kb_id, confidence) "
+                    "VALUES (:c, :t, :k, :conf)"
+                ),
+                [{"c": c, "t": t, "k": k, "conf": 1.0} for c, t, k in rows],
+            )
             conn.execute(
                 sql_text(
                     "UPDATE bb_tag t SET chunk_count = ("

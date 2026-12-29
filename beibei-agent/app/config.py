@@ -57,6 +57,16 @@ class Settings(BaseSettings):
     ocr_lang: str = "ch"
     ocr_use_gpu: bool = False
 
+    # ---------------- 分块打标 ----------------
+    # 低置信度分块交给 LLM 复核时的并发数。单块一次调用、最多 40 块，
+    # 串行要几十秒到几分钟；并发 4 路总耗时约降到 1/4。
+    tag_llm_concurrency: int = 4
+
+    # ---------------- 批量 LLM 任务并发 ----------------
+    # 判分（每道主观题一次调用）、出题自检（每道题一次调用）的并发数。
+    # 串行判 30 道主观题要几分钟，并发后总耗时约降到 1/N。
+    llm_concurrency: int = 4
+
     # ---------------- LLM ----------------
     llm_provider: str = "deepseek"
     # 无 API Key 时的演示模式：用本地 Mock 模型跑通全链路（不是假数据，
